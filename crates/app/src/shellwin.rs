@@ -1,0 +1,281 @@
+//! Shell window introspection and navigation, out of process:
+//! classify the foreground window, list folders open in Explorer (COM
+//! `IShellWindows`), and navigate Explorer windows and common file dialogs.
+
+use crate::util::{WStr, from_wide};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::UI::Shell::{IShellWindows, IWebBrowser2, ShellWindows};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BSTR, Interface, VARIANT};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowKind {
+    Explorer,
+    FileDialog,
+    Desktop,
+    Other,
+}
+
+pub fn foreground() -> HWND {
+    // SAFETY: plain query.
+    unsafe { GetForegroundWindow() }
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: buffer sized as passed.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Depth-first search for a descendant of `class`.
+pub fn find_descendant(parent: HWND, class: &str) -> Option<HWND> {
+    struct Ctx<'a> {
+        class: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
+        // SAFETY: lp is the &mut Ctx passed below.
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        if class_name(hwnd) == ctx.class {
+            ctx.found = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = Ctx { class, found: None };
+    // SAFETY: callback only lives for the duration of the call.
+    unsafe {
+        let _ = EnumChildWindows(parent, Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+pub fn classify(hwnd: HWND) -> WindowKind {
+    if hwnd.0.is_null() {
+        return WindowKind::Other;
+    }
+    match class_name(hwnd).as_str() {
+        "CabinetWClass" | "ExploreWClass" => WindowKind::Explorer,
+        "Progman" | "WorkerW" => WindowKind::Desktop,
+        "#32770" if is_file_dialog(hwnd) => WindowKind::FileDialog,
+        _ => WindowKind::Other,
+    }
+}
+
+/// Common file dialog: a `#32770` with a shell view and a file-name box.
+fn is_file_dialog(hwnd: HWND) -> bool {
+    find_descendant(hwnd, "SHELLDLL_DefView").is_some() && file_name_edit(hwnd).is_some()
+}
+
+/// The dialog's file-name edit control (Vista-style combo id 0x47C, or
+/// legacy edit id 0x480).
+fn file_name_edit(dlg: HWND) -> Option<HWND> {
+    // SAFETY: plain lookups.
+    unsafe {
+        if let Ok(combo) = GetDlgItem(dlg, 0x47C) {
+            if let Some(edit) = find_descendant(combo, "Edit") {
+                return Some(edit);
+            }
+        }
+        GetDlgItem(dlg, 0x480).ok()
+    }
+}
+
+/// Keyboard focus is in the item list (not in a rename box or address bar).
+pub fn focus_in_item_view(top: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+    // SAFETY: plain queries.
+    unsafe {
+        let tid = GetWindowThreadProcessId(top, None);
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(tid, &mut gti).is_err() || gti.hwndFocus.0.is_null() {
+            return false;
+        }
+        let cls = class_name(gti.hwndFocus);
+        if cls != "DirectUIHWND" && cls != "SysListView32" {
+            return false;
+        }
+        let parent = GetParent(gti.hwndFocus).unwrap_or_default();
+        class_name(parent) == "SHELLDLL_DefView"
+    }
+}
+
+/// The foreground window covers its whole monitor (games, presentations).
+pub fn foreground_is_fullscreen() -> bool {
+    let fg = foreground();
+    if fg.0.is_null() || classify(fg) == WindowKind::Desktop {
+        return false;
+    }
+    // SAFETY: plain queries.
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom
+    }
+}
+
+/// An open Explorer window and its folder.
+#[derive(Clone, Debug)]
+pub struct ExplorerFolder {
+    pub hwnd: HWND,
+    pub path: String,
+}
+
+fn shell_windows() -> Option<IShellWindows> {
+    // SAFETY: COM is initialised on the UI thread at startup.
+    unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok() }
+}
+
+/// `file:///C:/Some%20Dir` → `C:\Some Dir`.
+pub fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file:///").or_else(|| url.strip_prefix("file://"))?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'/' { b'\\' } else { bytes[i] });
+        i += 1;
+    }
+    let s = String::from_utf8(out).ok()?;
+    // UNC paths come as file://server/share.
+    Some(if url.starts_with("file:///") { s } else { format!(r"\\{s}") })
+}
+
+/// File-system folders open in Explorer, most recently active first.
+pub fn explorer_folders() -> Vec<ExplorerFolder> {
+    let Some(sw) = shell_windows() else { return Vec::new() };
+    let mut found = Vec::new();
+    // SAFETY: COM calls on valid interfaces.
+    unsafe {
+        let count = sw.Count().unwrap_or(0);
+        for i in 0..count {
+            let Ok(disp) = sw.Item(&VARIANT::from(i)) else { continue };
+            let Ok(wb) = disp.cast::<IWebBrowser2>() else { continue };
+            let hwnd = HWND(wb.HWND().map(|h| h.0 as *mut _).unwrap_or(std::ptr::null_mut()));
+            let url: BSTR = wb.LocationURL().unwrap_or_default();
+            if let Some(path) = file_url_to_path(&url.to_string()) {
+                found.push(ExplorerFolder { hwnd, path });
+            }
+        }
+    }
+    // Order by z-order (top-most first).
+    let mut ordered = Vec::new();
+    // SAFETY: walking top-level windows.
+    unsafe {
+        let mut w = GetTopWindow(None).unwrap_or_default();
+        while !w.0.is_null() {
+            if let Some(pos) = found.iter().position(|f| f.hwnd == w) {
+                ordered.push(found.remove(pos));
+            }
+            w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+    ordered.extend(found);
+    ordered
+}
+
+/// Folder shown by an Explorer window.
+pub fn explorer_folder_of(hwnd: HWND) -> Option<String> {
+    explorer_folders().into_iter().find(|f| f.hwnd == hwnd).map(|f| f.path)
+}
+
+/// Navigate an Explorer window to `path`.
+pub fn explorer_navigate(hwnd: HWND, path: &str) -> bool {
+    let Some(sw) = shell_windows() else { return false };
+    // SAFETY: COM calls on valid interfaces.
+    unsafe {
+        let count = sw.Count().unwrap_or(0);
+        for i in 0..count {
+            let Ok(disp) = sw.Item(&VARIANT::from(i)) else { continue };
+            let Ok(wb) = disp.cast::<IWebBrowser2>() else { continue };
+            if wb.HWND().map(|h| h.0 as *mut core::ffi::c_void) != Ok(hwnd.0) {
+                continue;
+            }
+            let target = VARIANT::from(BSTR::from(path));
+            return wb.Navigate2(&target, None, None, None, None).is_ok();
+        }
+    }
+    false
+}
+
+/// Point a common file dialog at `path`: put the folder into the file-name
+/// box, press OK (the dialog navigates instead of closing), then restore
+/// whatever file name the user had typed.
+pub fn dialog_navigate(dlg: HWND, path: &str) -> bool {
+    let Some(edit) = file_name_edit(dlg) else { return false };
+    // SAFETY: cross-process WM_GETTEXT/WM_SETTEXT are marshalled by the system.
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let n = SendMessageW(edit, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize)).0 as usize;
+        let original = from_wide(&buf[..n.min(buf.len())]);
+        let p = WStr::new(path);
+        SendMessageW(edit, WM_SETTEXT, WPARAM(0), LPARAM(p.pcwstr().0 as isize));
+        let ok = match GetDlgItem(dlg, 1) {
+            Ok(button) => {
+                SendMessageW(button, BM_CLICK, WPARAM(0), LPARAM(0));
+                true
+            }
+            Err(_) => {
+                SendMessageW(edit, WM_KEYDOWN, WPARAM(0x0D), LPARAM(0));
+                SendMessageW(edit, WM_KEYUP, WPARAM(0x0D), LPARAM(0));
+                true
+            }
+        };
+        let o = WStr::new(&original);
+        SendMessageW(edit, WM_SETTEXT, WPARAM(0), LPARAM(o.pcwstr().0 as isize));
+        ok
+    }
+}
+
+/// Put `name` in a file dialog's file-name box and confirm (open/save a file).
+pub fn dialog_choose_file(dlg: HWND, full_path: &str) -> bool {
+    let Some(edit) = file_name_edit(dlg) else { return false };
+    let p = WStr::new(full_path);
+    // SAFETY: as above.
+    unsafe {
+        SendMessageW(edit, WM_SETTEXT, WPARAM(0), LPARAM(p.pcwstr().0 as isize));
+        if let Ok(button) = GetDlgItem(dlg, 1) {
+            SendMessageW(button, BM_CLICK, WPARAM(0), LPARAM(0));
+        }
+    }
+    true
+}
+
+/// Navigate whatever `hwnd` is (Explorer or file dialog) to `path`.
+pub fn navigate(hwnd: HWND, path: &str) -> bool {
+    match classify(hwnd) {
+        WindowKind::Explorer => explorer_navigate(hwnd, path),
+        WindowKind::FileDialog => dialog_navigate(hwnd, path),
+        _ => false,
+    }
+}
+
+/// Folder that "current folder" commands (mkdir, touch, ..) act on.
+pub fn current_folder(hwnd: HWND) -> Option<String> {
+    match classify(hwnd) {
+        WindowKind::Explorer => explorer_folder_of(hwnd),
+        WindowKind::Desktop => dirs_desktop(),
+        _ => None,
+    }
+}
+
+fn dirs_desktop() -> Option<String> {
+    std::env::var("USERPROFILE").ok().map(|p| format!(r"{p}\Desktop"))
+}
