@@ -29,29 +29,35 @@ listary-reimpl keeps everything native and in one process:
 | On-disk index | ~500 MB | < 60 MB |
 | Keystroke → frame (p99) | TBD | < 16 ms |
 
-Already measured (`docs/performance-baseline.md`): 1.05 M entries take
-**43 MiB** in memory and on disk; keyword queries run at p50 6.9 ms over the
-whole index. Scores match the reference engine exactly in keyword mode and
-on 33/35 fuzzy queries (`scripts/oracle-diff.sh`).
+Measured so far (`docs/performance-baseline.md`): 1.05 M entries take
+**43 MiB** in memory and on disk; while typing, each further keystroke
+refines the previous matches in **1.6 ms** (p50) over the whole index.
+Scores match the reference engine exactly in keyword mode and on 33/35 fuzzy
+queries (`scripts/oracle-diff.sh`).
 
 ## Workspace
 
 ```text
 crates/
-  core/      lr-core     shared types: attributes, priorities, time, errors
-  matcher/   lr-matcher  keyword / fuzzy / pinyin matchers + prefilter masks
-  index/     lr-index    columnar in-memory file table, folder scan, snapshots
-  search/    lr-search   query parser, pruned parallel scan, result pages
-  cli/       lr-cli      `lr` tool: index, search, batch, bench
-oracle/                  differential harness driving the reference engine DLL
+  core/      lr-core      shared types: attributes, priorities, time, errors
+  matcher/   lr-matcher   keyword / fuzzy / pinyin matchers + prefilter masks
+  index/     lr-index     columnar in-memory file table, folder scan, snapshots
+  search/    lr-search    query parser, pruned parallel scan, incremental refinement
+  ntfs/      lr-ntfs      MFT reader, USN journal, volume handles (Windows parts)
+  service/   lr-service   elevated read-only volume-handle broker (Windows)
+  settings/  lr-settings  settings, usage history, Listary profile import
+  app/       lr-app       the desktop app `listary-reimpl.exe` (Win32 + Direct2D)
+  cli/       lr-cli       `lr` tool: index, search, batch, bench, import
+oracle/                   differential harness driving the reference engine DLL
 tools/
   ilspy/  ida/  proto/   reverse-engineering helpers (outputs stay in re-cache/)
 scripts/                 WSL2 wrappers (ilspy dump, headless IDA, Windows builds)
 docs/                    architecture, binary inventory, RE specifications
 ```
 
-More crates (ntfs, service, settings, app) land as the roadmap
-progresses; see [ROADMAP.md](ROADMAP.md) and [docs/architecture.md](docs/architecture.md).
+Status per phase: [ROADMAP.md](ROADMAP.md); per feature:
+[docs/feature-inventory.md](docs/feature-inventory.md); how to build and use
+it: [docs/usage.md](docs/usage.md).
 
 ## Usage
 
@@ -64,7 +70,9 @@ lr bench index.lrix tools/bench/queries.txt    # latency percentiles
 
 ## Documentation
 
+- [Usage](docs/usage.md) — build, keys, query syntax, NTFS broker, settings
 - [Roadmap](ROADMAP.md) — phases P0–P5 and their gates
+- [Feature inventory](docs/feature-inventory.md) — parity matrix
 - [Architecture](docs/architecture.md) — process model, crates, data layout
 - [Binary inventory](docs/binary-inventory.md) — pinned reference build
 - [Performance baseline](docs/performance-baseline.md)

@@ -1,0 +1,84 @@
+# Using listary-reimpl
+
+## Build
+
+From WSL2 (or any Linux with mingw-w64) for Windows:
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu -p lr-app -p lr-service -p lr-cli
+# target/x86_64-pc-windows-gnu/release/{listary-reimpl,lr-service,lr}.exe
+```
+
+## Run
+
+`listary-reimpl.exe` starts in the notification area. Press **Ctrl twice**
+to open the launcher (`--show` opens it right away).
+
+| Key | Action |
+| --- | --- |
+| type | search apps, files, folders; `g text` web search; `cmd` commands |
+| ↑ ↓ PgUp PgDn | move the selection |
+| Enter | open |
+| Ctrl+Enter | open the containing folder with the item selected |
+| Shift+Enter | run as administrator |
+| → (at the end of the query) / right click | shell context menu |
+| Tab | complete into the selected folder (`C:\path\` + keep typing) |
+| Ctrl+Shift+C | copy the selected path |
+| Ctrl+Backspace | delete the previous word |
+| Esc | clear the query, then hide |
+
+Query syntax: `proj\ src\ main` (folder parts), `c:\ notes` (one drive),
+`doc: report` (search filters: `folder file doc pic video audio` and your
+own).
+
+In Explorer or a file dialog, just start typing to search; folder results
+open in that window. In a file dialog **Ctrl+G** shows open Explorer folders,
+favorites and recent folders; new file dialogs jump to the current Explorer
+folder automatically (Options → "Jump new file dialogs…").
+
+## Fast NTFS indexing (optional, one-time, elevated)
+
+Without help the app indexes drives by walking folders (slow, low priority).
+For the MFT + USN journal path install the volume broker once from an
+**elevated** prompt:
+
+```bat
+lr-service.exe install      :: registers and starts "lr-volume-broker" (LocalSystem)
+lr-service.exe uninstall    :: removes it again
+```
+
+The service only answers "give me a read-only handle to volume X:" for the
+process asking, nothing else. Alternatively run the app itself elevated.
+
+## Files
+
+`%APPDATA%\listary-reimpl\`: `settings.json`, `history.json`, `index.lrix`
+(+ `index.<X>.lrvol` journal cursors per volume), `app.log`.
+
+Options (tray → Options…) cover the common switches; everything else is in
+`settings.json` (tray → Open settings file), including search filters, web
+searches, commands, favorites, priorities, custom folders and file-manager
+integrations:
+
+```json
+"integrations": [
+  { "name": "Total Commander", "window_class": "TTOTAL_CMD", "navigate": "\"{exe}\" /O /S /L=\"{path}\"" }
+]
+```
+
+Tray → "Import Listary settings" merges an existing Listary profile
+(favorites, search filters, web searches, custom commands, folder
+priorities, hotkeys, path history). The Listary profile is only read.
+
+## Tools
+
+```bash
+lr index <folders...> [--ntfs X:] -o index.lrix   # build a snapshot
+lr search index.lrix "query" [--fuzzy]            # one query
+lr bench index.lrix tools/bench/queries.txt [--typing]
+lr import-listary [--save]                        # profile import from the CLI
+listary-reimpl.exe --screenshot out.png --query "text" [--dark]   # offscreen render
+listary-reimpl.exe --selftest-quickswitch <folder>               # Quick Switch check
+scripts/oracle-diff.sh [--listary-table]          # parity against the reference engine
+```

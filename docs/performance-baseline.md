@@ -21,6 +21,11 @@ release build, 4 worker threads, `tools/bench/queries.txt`, 5 rounds each):
 | p90 | 14.7 ms | 23.0 ms |
 | p99 | 19.1 ms | 29.3 ms |
 
+Typing simulation (`lr bench --typing`, each keystroke refines the previous
+keystroke's matches): first keystroke p50 14.7 ms / p99 20.1 ms; following
+keystrokes p50 1.6 ms / p90 12.5 ms / p99 16.6 ms (keyword), p50 4.8 ms /
+p99 14.6 ms (fuzzy).
+
 Worst cases are 1–2 letter queries matching most of the index (`a`: 597 k
 matches). Index footprint for the same 1.05 M entries: **43 MiB** in memory,
 43 MiB snapshot, snapshot load 80–110 ms, process RSS 47 MB while indexing.

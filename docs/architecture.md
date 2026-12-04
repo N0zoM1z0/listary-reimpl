@@ -28,14 +28,31 @@ lr-search    query parser, pruned parallel scan, result pages
 lr-ntfs      (Windows) volume enumeration, MFT enumeration, USN journal tail
 lr-service   (Windows) elevated volume-handle broker
 lr-settings  settings model, JSON storage, import of the reference profile
-lr-cli       `lr` headless tool: index, search, batch, bench
-lr-app       (Windows) the desktop application
+lr-cli       `lr` headless tool: index, search, batch, bench, import
+lr-app       (Windows) the desktop application `listary-reimpl.exe`
 lr-oracle    (Windows) differential harness for the reference engine
 ```
 
 Everything above `lr-ntfs`/`lr-service`/`lr-app` is OS-independent and
 tested on Linux; Windows crates are cross-compiled from WSL2 with
 `x86_64-pc-windows-gnu`.
+
+## App internals (`lr-app`)
+
+```text
+UI thread                         search thread             indexer threads
+─────────                         ─────────────             ───────────────
+wnd_proc ── EN_CHANGE ─request──► coalesce → items::run ──► reads FileTable (RwLock)
+   ▲                              (apps, commands, web,       ▲
+   └──── WM_APP_RESULTS ◄──────── favorites, files)            │ USN tail / folder watch
+LL keyboard hook (double Ctrl, Ctrl+G, type-to-search)        │ writes, bumps generation
+WinEvent hook (file dialogs → auto Quick Switch)
+```
+
+Searches keep the previous keystroke's matches (`FileCache`) and refine
+them while the query only grows and the index generation is unchanged.
+Modal UI (context menus, tray menu) runs without holding the app state
+borrow so re-entrant messages are safe.
 
 ## Data layout
 
@@ -53,6 +70,6 @@ with a few large reads; masks are rebuilt when the pinyin table changed.
 | `listary_engine.dll` (Rust, RocksDB, uniffi) | `lr-index` + `lr-search` + `lr-ntfs`, in-process |
 | `Listary.exe` (WPF) | `lr-app` (Win32/Direct2D) |
 | `Listary.Service.exe` (WCF, SYSTEM) | `lr-service` (named pipe, read-only volume handles) |
-| `ListaryHook*.dll` + hosts (injection) | out-of-process WinEvent + UI Automation; injection only if needed |
+| `ListaryHook*.dll` + hosts (injection) | out-of-process: low-level keyboard hook + WinEvent hook + COM (`IShellWindows`), no injection |
 | `cnmatch.bin` | built-in table from pinyin-data + curated heteronyms (optional: read installed `cnmatch.bin`) |
 | RudderStack / Sentry / AutoUpdater | not implemented |
