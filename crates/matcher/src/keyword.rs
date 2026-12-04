@@ -1,0 +1,156 @@
+//! Keyword matcher: every whitespace-separated keyword must occur as a
+//! contiguous run in the name, in any order.
+//!
+//! Han chars may consume keyword chars through their readings (initial,
+//! full syllable). The last keyword may also end in an incomplete syllable
+//! unless the query ends in whitespace — i.e. the user is still typing it.
+//!
+//! Scoring (the reference does not publish one for keyword mode; this is
+//! our own, calibrated against the oracle):
+//! `sum(1000 * keyword_len - 2 * start - entry) - 10 * name_len`, where
+//! `entry` is 0 at a word start and 300 otherwise. Keywords are tried
+//! longest first so mismatching names fail fast.
+
+use crate::fold::fold;
+use crate::step::steps;
+use crate::text::{Text, is_word_start};
+
+/// Longest keyword evaluated (matches the reference's cap).
+pub const MAX_KEYWORD: usize = 50;
+const MID_WORD: i32 = 300;
+
+#[derive(Clone, Debug)]
+struct Keyword {
+    chars: Vec<char>,
+    allow_incomplete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeywordMatcher {
+    keywords: Vec<Keyword>,
+}
+
+impl KeywordMatcher {
+    pub fn new(query: &str) -> Self {
+        let trailing_space = query.ends_with([' ', '\t']);
+        let parts: Vec<&str> = query.split([' ', '\t']).filter(|s| !s.is_empty()).collect();
+        let last = parts.len().saturating_sub(1);
+        let mut keywords: Vec<Keyword> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Keyword {
+                chars: p.chars().map(fold).take(MAX_KEYWORD).collect(),
+                allow_incomplete: i == last && !trailing_space,
+            })
+            .collect();
+        keywords.sort_by(|a, b| b.chars.len().cmp(&a.chars.len()));
+        KeywordMatcher { keywords }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keywords.is_empty()
+    }
+
+    /// All folded keyword chars (for the prefilter mask).
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.keywords.iter().flat_map(|k| k.chars.iter().copied())
+    }
+
+    #[inline]
+    pub fn score<T: Text + ?Sized>(&self, t: &T) -> Option<i32> {
+        self.run(t, None)
+    }
+
+    pub fn score_positions<T: Text + ?Sized>(&self, t: &T) -> Option<(i32, Vec<usize>)> {
+        let mut pos = Vec::new();
+        let s = self.run(t, Some(&mut pos))?;
+        pos.sort_unstable();
+        pos.dedup();
+        Some((s, pos))
+    }
+
+    fn run<T: Text + ?Sized>(&self, t: &T, mut positions: Option<&mut Vec<usize>>) -> Option<i32> {
+        let mut score = -(t.len() as i32) * 10;
+        for kw in &self.keywords {
+            let (start, len) = find(kw, t)?;
+            let entry = if is_word_start(t, start) { 0 } else { MID_WORD };
+            score += 1000 * kw.chars.len() as i32 - 2 * start as i32 - entry;
+            if let Some(p) = positions.as_deref_mut() {
+                p.extend(start..start + len);
+            }
+        }
+        Some(score.max(1))
+    }
+}
+
+/// First occurrence of `kw` in `t`: `(start, name chars covered)`.
+fn find<T: Text + ?Sized>(kw: &Keyword, t: &T) -> Option<(usize, usize)> {
+    let q = &kw.chars[..];
+    let m = q.len();
+    let n = t.len();
+    if t.plain_only() {
+        if m > n {
+            return None;
+        }
+        return (0..=n - m)
+            .find(|&i| (0..m).all(|j| t.folded(i + j) == q[j]))
+            .map(|i| (i, m));
+    }
+    // Reachable keyword positions after each name char, as a bitset
+    // (keywords are capped at 50 chars, so 64 bits suffice).
+    for start in 0..n {
+        let mut reach: u64 = 1;
+        let mut p = start;
+        while p < n && reach != 0 {
+            let mut next: u64 = 0;
+            let mut r = reach;
+            while r != 0 {
+                let k = r.trailing_zeros() as usize;
+                r &= r - 1;
+                for step in steps(t, p, q, k, kw.allow_incomplete).as_slice() {
+                    next |= 1 << (k + step.len as usize);
+                }
+            }
+            if next >> m & 1 == 1 {
+                return Some((start, p - start + 1));
+            }
+            reach = next & !(1 << m);
+            p += 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::with_text;
+
+    fn score(q: &str, name: &str) -> Option<i32> {
+        let m = KeywordMatcher::new(q);
+        with_text(name, |t| m.score(t), |t| m.score(t))
+    }
+
+    #[test]
+    fn all_keywords_any_order() {
+        assert!(score("report 2024", "2024 Annual Report.docx").is_some());
+        assert!(score("report 2025", "2024 Annual Report.docx").is_none());
+        assert!(score("nual", "2024 Annual Report.docx").is_some());
+    }
+
+    #[test]
+    fn word_start_beats_mid_word() {
+        assert!(score("port", "port.txt").unwrap() > score("port", "report.txt").unwrap());
+    }
+
+    #[test]
+    fn pinyin_keywords() {
+        assert!(score("zg", "我的中国心.mp3").is_some());
+        assert!(score("zhongguo", "我的中国心.mp3").is_some());
+        assert!(score("zhongg", "中国").is_some());
+        assert!(score("zho", "中国").is_some(), "incomplete last keyword");
+        assert!(score("zho ", "中国").is_none(), "trailing space completes it");
+        assert!(score("zho guo", "中国").is_none(), "only the last keyword may be incomplete");
+        assert!(score("wzx", "我的中国心").is_none(), "keyword runs must be contiguous");
+    }
+}

@@ -1,0 +1,46 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Local build outputs, benchmark runs, scratch corpora
+/build/
+/artifacts/local/
+
+# Never commit vendor binaries or anything derived byte-for-byte from them
+*.exe
+*.dll
+*.pdb
+*.sys
+*.bin
+*.msi
+
+# Reverse-engineering caches: raw decompiler output, analyzer databases
+/re-cache/
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# User data from a real Listary profile (history, preferences, index caches)
+PathHistory*.json
+SearchHistory*.json
+Preferences*.json
+DiskIndex.db
+*.sst
+ListaryLog*.txt
+ListaryEngineLog*.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
