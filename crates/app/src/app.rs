@@ -61,6 +61,7 @@ pub struct Shared {
 }
 
 fn worker(shared: Arc<Shared>, rx: Receiver<Request>, hwnd: isize) {
+    let mut cache = items::FileCache::default();
     while let Ok(mut req) = rx.recv() {
         while let Ok(newer) = rx.try_recv() {
             req = newer; // only the latest query matters
@@ -79,8 +80,9 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Request>, hwnd: isize) {
                 current_folder: req.current_folder.as_deref(),
                 threads: settings.search.search_threads.max(1) as usize,
                 now: crate::portable::now(),
+                index_generation: shared.index.generation.load(Ordering::SeqCst),
             };
-            items::run(&req.query, &ctx, &shared.cancel)
+            items::run(&req.query, &ctx, &shared.cancel, &mut cache)
         };
         if req.generation == shared.latest.load(Ordering::SeqCst) {
             *shared.results.lock().unwrap() = Some((req.generation, results));

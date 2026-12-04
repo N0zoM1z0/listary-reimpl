@@ -94,6 +94,20 @@ struct Compiled<'a> {
 
 /// Run a search over `table` with up to `threads` workers.
 pub fn search(table: &FileTable, params: &SearchParams, threads: usize, cancel: Option<&AtomicBool>) -> SearchOutcome {
+    search_ex(table, params, threads, cancel, None, false).0
+}
+
+/// [`search`] over all entries or only `subset`, optionally returning every
+/// matching id (for incremental refinement: when the user extends the
+/// query, the new matches are a subset of the previous ones).
+pub fn search_ex(
+    table: &FileTable,
+    params: &SearchParams,
+    threads: usize,
+    cancel: Option<&AtomicBool>,
+    subset: Option<&[EntryId]>,
+    collect: bool,
+) -> (SearchOutcome, Option<Vec<EntryId>>) {
     let mut path_roots = Vec::new();
     for p in &params.only_in_paths {
         if let Some(id) = table.find_path(p) {
@@ -101,7 +115,7 @@ pub fn search(table: &FileTable, params: &SearchParams, threads: usize, cancel: 
         }
     }
     if !params.only_in_paths.is_empty() && path_roots.is_empty() {
-        return SearchOutcome::default();
+        return (SearchOutcome::default(), collect.then(Vec::new));
     }
     let c = Compiled {
         table,
@@ -116,16 +130,19 @@ pub fn search(table: &FileTable, params: &SearchParams, threads: usize, cancel: 
         extensions: params.extensions.iter().map(|e| e.trim_start_matches('.').to_ascii_lowercase()).collect(),
     };
 
-    let slots = table.slots();
-    let threads = threads.clamp(1, 64).min(slots / 4096 + 1);
-    let chunk = slots.div_ceil(threads);
-    let parts: Vec<(usize, Vec<Hit>, bool)> = std::thread::scope(|s| {
+    let n = subset.map_or(table.slots(), <[EntryId]>::len);
+    let threads = threads.clamp(1, 64).min(n / 4096 + 1);
+    let chunk = n.div_ceil(threads).max(1);
+    let parts: Vec<Part> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 let c = &c;
-                let lo = t * chunk;
-                let hi = ((t + 1) * chunk).min(slots);
-                s.spawn(move || c.scan_range(lo, hi, cancel))
+                let lo = (t * chunk).min(n);
+                let hi = ((t + 1) * chunk).min(n);
+                s.spawn(move || match subset {
+                    Some(ids) => c.scan(ids[lo..hi].iter().map(|&i| i as usize), cancel, collect),
+                    None => c.scan(lo..hi, cancel, collect),
+                })
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("search worker panicked")).collect()
@@ -134,13 +151,25 @@ pub fn search(table: &FileTable, params: &SearchParams, threads: usize, cancel: 
     let mut total = 0;
     let mut cancelled = false;
     let mut hits = Vec::new();
-    for (n, h, cx) in parts {
-        total += n;
-        cancelled |= cx;
-        hits.extend(h);
+    let mut matched = collect.then(Vec::new);
+    for part in parts {
+        total += part.total;
+        cancelled |= part.cancelled;
+        hits.extend(part.hits);
+        if let Some(m) = matched.as_mut() {
+            m.extend(part.matched);
+        }
     }
     finish(&mut hits, params);
-    SearchOutcome { total, hits, cancelled }
+    (SearchOutcome { total, hits, cancelled }, matched)
+}
+
+/// One worker's share of a scan.
+struct Part {
+    total: usize,
+    hits: Vec<Hit>,
+    cancelled: bool,
+    matched: Vec<EntryId>,
 }
 
 type Key = (i64, u64);
@@ -167,7 +196,7 @@ fn finish(hits: &mut Vec<Hit>, params: &SearchParams) -> Option<Key> {
 }
 
 impl Compiled<'_> {
-    fn scan_range(&self, lo: usize, hi: usize, cancel: Option<&AtomicBool>) -> (usize, Vec<Hit>, bool) {
+    fn scan(&self, ids: impl Iterator<Item = usize>, cancel: Option<&AtomicBool>, collect: bool) -> Part {
         let t = self.table;
         let p = self.params;
         let cap = p.max_results;
@@ -178,12 +207,14 @@ impl Compiled<'_> {
         // Entries of one folder are usually adjacent: cache the path verdict.
         let mut cached_parent = PathCache::new();
         let mut threshold: Option<Key> = None;
+        let mut matched = Vec::new();
 
-        for (i, &mask) in masks.iter().enumerate().take(hi).skip(lo) {
-            if i & 0xFFFF == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return (total, out, true);
+        for (n, i) in ids.enumerate() {
+            if n & 0xFFFF == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Part { total, hits: out, cancelled: true, matched };
             }
             let id = i as EntryId;
+            let mask = masks[i];
             let flags = t.flags(id);
             // Roots are searchable too; their name is their full path
             // (reference behaviour).
@@ -219,6 +250,9 @@ impl Compiled<'_> {
                 if key_of(p.score_by, bound, combined_score(prio, bound, t.mtime(id))) <= th {
                     if self.matcher.is_match(name) && self.path_ok_cached(t.parent(id), &mut cached_parent) {
                         total += 1;
+                        if collect {
+                            matched.push(id);
+                        }
                     }
                     continue;
                 }
@@ -228,12 +262,15 @@ impl Compiled<'_> {
                 continue;
             }
             total += 1;
+            if collect {
+                matched.push(id);
+            }
             out.push(Hit { id, score, combined: combined_score(prio, score, t.mtime(id)) });
             if cap > 0 && out.len() >= cap.saturating_mul(2).max(64) {
                 threshold = finish(&mut out, p);
             }
         }
-        (total, out, false)
+        Part { total, hits: out, cancelled: false, matched }
     }
 
     #[inline]
@@ -404,6 +441,23 @@ mod tests {
                     assert_eq!(capped.total, all.total, "{q} {kind:?}");
                     assert_eq!(capped.hits, all.hits, "{q} {kind:?} {score_by:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_subset_equals_full() {
+        let t = table();
+        for kind in [MatcherKind::Keyword, MatcherKind::Fuzzy] {
+            let p1 = SearchParams { query: "no".into(), kind, max_results: 20, ..Default::default() };
+            let (_, ids) = search_ex(&t, &p1, 3, None, None, true);
+            let ids = ids.unwrap();
+            for q in ["noi", "nois", "noise1", "noise 9"] {
+                let p2 = SearchParams { query: q.into(), ..p1.clone() };
+                let full = search(&t, &p2, 3, None);
+                let (sub, _) = search_ex(&t, &p2, 3, None, Some(&ids), false);
+                assert_eq!(sub.total, full.total, "{q} {kind:?}");
+                assert_eq!(sub.hits, full.hits, "{q} {kind:?}");
             }
         }
     }

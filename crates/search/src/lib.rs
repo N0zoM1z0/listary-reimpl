@@ -13,7 +13,7 @@ pub mod scan;
 
 pub use query::{ParsedQuery, parse};
 pub use results::{ResultDetail, SortBy, page};
-pub use scan::{Hit, ScoreBy, SearchOutcome, SearchParams, search};
+pub use scan::{Hit, ScoreBy, SearchOutcome, SearchParams, search, search_ex};
 
 /// Default worker count: a few threads are plenty for in-memory scans and
 /// keep the machine responsive.

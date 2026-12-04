@@ -57,7 +57,6 @@ struct Fns {
     free: unsafe extern "C" fn(Obj, *mut CallStatus),
     shutdown: unsafe extern "C" fn(Obj, *mut CallStatus),
     start: unsafe extern "C" fn(Obj, RustBuffer) -> Handle,
-    wait_for_indexers: unsafe extern "C" fn(Obj, RustBuffer) -> Handle,
     get_indexer_infos: unsafe extern "C" fn(Obj) -> Handle,
     open_session: unsafe extern "C" fn(Obj, RustBuffer) -> Handle,
     search: unsafe extern "C" fn(Obj, RustBuffer) -> Handle,
@@ -184,7 +183,6 @@ impl Engine {
                 free: sym(m, &format!("{u}free_listaryengine"))?,
                 shutdown: sym(m, &format!("{u}method_listaryengine_shutdown"))?,
                 start: sym(m, &format!("{u}method_listaryengine_start"))?,
-                wait_for_indexers: sym(m, &format!("{u}method_listaryengine_wait_for_indexers"))?,
                 get_indexer_infos: sym(m, &format!("{u}method_listaryengine_get_indexer_infos"))?,
                 open_session: sym(m, &format!("{u}method_listaryengine_open_session"))?,
                 search: sym(m, &format!("{u}method_listaryengine_search"))?,
@@ -330,15 +328,6 @@ impl Engine {
         let arg = self.buffer(&w.0)?;
         // SAFETY: handle + owned argument buffer per the uniffi ABI.
         let h = unsafe { (self.f.start)(self.handle()?, arg) };
-        parse_infos(&self.await_buf(h)?)
-    }
-
-    pub fn wait_for_indexers(&self, ids: &[String]) -> Result<Vec<IndexerInfo>, String> {
-        let mut w = Writer::default();
-        w.strs(ids);
-        let arg = self.buffer(&w.0)?;
-        // SAFETY: as above.
-        let h = unsafe { (self.f.wait_for_indexers)(self.handle()?, arg) };
         parse_infos(&self.await_buf(h)?)
     }
 

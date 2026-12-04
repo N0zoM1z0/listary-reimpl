@@ -8,7 +8,9 @@
 //! listary-reimpl.exe --selftest-quickswitch <folder>   (exit code 0 = pass)
 //! ```
 
+#[cfg(any(windows, test))]
 mod items;
+#[cfg(any(windows, test))]
 mod portable;
 
 #[cfg(windows)]

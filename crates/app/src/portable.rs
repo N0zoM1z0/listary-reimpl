@@ -1,4 +1,5 @@
 //! Platform-independent helpers (tested on any host).
+#![cfg_attr(not(windows), allow(dead_code))] // used by the Windows UI modules
 
 /// Unix seconds now.
 pub fn now() -> u64 {

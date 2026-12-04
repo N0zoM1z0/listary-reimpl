@@ -38,9 +38,10 @@ pub fn run(args: &[String], at: usize) -> Result<()> {
         current_folder: None,
         threads: 4,
         now: crate::portable::now(),
+        index_generation: 0,
     };
     let t0 = std::time::Instant::now();
-    let results = items::run(query, &ctx, &AtomicBool::new(false));
+    let results = items::run(query, &ctx, &AtomicBool::new(false), &mut items::FileCache::default());
     let ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let lay = Layout::new(1.25);

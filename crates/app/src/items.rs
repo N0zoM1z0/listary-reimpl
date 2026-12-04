@@ -8,7 +8,7 @@
 
 use lr_index::FileTable;
 use lr_matcher::{Matcher, MatcherKind};
-use lr_search::{SearchParams, parse, search};
+use lr_search::{SearchParams, parse, search_ex};
 use lr_settings::{History, Settings};
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
@@ -55,6 +55,7 @@ impl Item {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows UI modules
     pub fn is_path(&self) -> bool {
         matches!(self.kind, Kind::File | Kind::Folder | Kind::App | Kind::Favorite | Kind::Recent)
     }
@@ -70,6 +71,18 @@ pub struct Context<'a> {
     pub current_folder: Option<&'a str>,
     pub threads: usize,
     pub now: u64,
+    /// Changes whenever the file index changes (invalidates [`FileCache`]).
+    pub index_generation: u64,
+}
+
+/// Matches of the previous keystroke, reused when the query only grew.
+#[derive(Default)]
+pub struct FileCache {
+    query: String,
+    kind: Option<MatcherKind>,
+    generation: u64,
+    flags: (bool, bool, bool),
+    ids: Vec<lr_index::EntryId>,
 }
 
 pub struct Results {
@@ -77,7 +90,7 @@ pub struct Results {
     pub total_files: usize,
 }
 
-pub fn run(query: &str, ctx: &Context<'_>, cancel: &AtomicBool) -> Results {
+pub fn run(query: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache) -> Results {
     let mut items = Vec::new();
     let trimmed = query.trim_start();
     if trimmed.is_empty() {
@@ -87,7 +100,7 @@ pub fn run(query: &str, ctx: &Context<'_>, cancel: &AtomicBool) -> Results {
     keyword_items(trimmed, ctx, &mut items);
     apps(trimmed, ctx, &mut items);
     favorites(trimmed, ctx, &mut items);
-    let total_files = files(trimmed, ctx, cancel, &mut items);
+    let total_files = files(trimmed, ctx, cancel, cache, &mut items);
     Results { items, total_files }
 }
 
@@ -194,7 +207,7 @@ fn recent(ctx: &Context<'_>, out: &mut Vec<Item>) {
 }
 
 /// File search with filters (`doc: x`), folder parts and the history boost.
-fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, out: &mut Vec<Item>) -> usize {
+fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache, out: &mut Vec<Item>) -> usize {
     let parsed = parse(q);
     let s = &ctx.settings.search;
     let kind = if s.fuzzy { MatcherKind::Fuzzy } else { MatcherKind::Keyword };
@@ -227,7 +240,22 @@ fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, out: &mut Vec<Item>) -
     if params.query.trim().is_empty() && params.folder_parts.is_empty() && parsed.filters.is_empty() {
         return 0;
     }
-    let outcome = search(ctx.files, &params, ctx.threads, Some(cancel));
+    // Plain name queries can refine the previous keystroke's matches.
+    let plain = params.folder_parts.is_empty() && params.only_in_paths.is_empty() && params.extensions.is_empty() && params.modified_range.is_none();
+    let flags = (params.search_files, params.search_folders, params.include_low_priority);
+    let reuse = plain
+        && cache.kind == Some(kind)
+        && cache.generation == ctx.index_generation
+        && cache.flags == flags
+        && !cache.query.is_empty()
+        && params.query.starts_with(&cache.query);
+    let subset = reuse.then_some(cache.ids.as_slice());
+    let (outcome, matched) = search_ex(ctx.files, &params, ctx.threads, Some(cancel), subset, plain);
+    if let Some(ids) = matched.filter(|_| !outcome.cancelled) {
+        *cache = FileCache { query: params.query.clone(), kind: Some(kind), generation: ctx.index_generation, flags, ids };
+    } else if !plain {
+        *cache = FileCache::default();
+    }
     let t = ctx.files;
     let mut hits: Vec<(i64, lr_index::EntryId, String)> = outcome
         .hits
@@ -286,22 +314,30 @@ mod tests {
         apps.push(sm, "Visual Studio Code.lnk", FileAttributes(FileAttributes::ARCHIVE), 0);
         let settings = Settings::default();
         let history = History::default();
-        let ctx = Context { files: &files, apps: &apps, settings: &settings, history: &history, current_folder: None, threads: 1, now: 0 };
+        let ctx = Context { files: &files, apps: &apps, settings: &settings, history: &history, current_folder: None, threads: 1, now: 0, index_generation: 0 };
         let cancel = AtomicBool::new(false);
+        let mut cache = FileCache::default();
 
-        let r = run("vsc", &ctx, &cancel);
+        let r = run("vsc", &ctx, &cancel, &mut cache);
         assert_eq!(r.items[0].kind, Kind::App);
         assert_eq!(r.items[0].title, "Visual Studio Code");
 
-        let r = run("doc: report", &ctx, &cancel);
+        let r = run("doc: report", &ctx, &cancel, &mut cache);
         let titles: Vec<&str> = r.items.iter().filter(|i| i.kind == Kind::File).map(|i| i.title.as_str()).collect();
         assert_eq!(titles, vec!["Annual Report.docx"]);
 
-        let r = run("g rust lang", &ctx, &cancel);
+        let r = run("g rust lang", &ctx, &cancel, &mut cache);
         assert_eq!(r.items[0].kind, Kind::Web);
         assert!(r.items[0].target.ends_with("q=rust%20lang"));
 
-        let r = run("cmd", &ctx, &cancel);
+        let r = run("cmd", &ctx, &cancel, &mut cache);
         assert_eq!(r.items[0].kind, Kind::Command);
+
+        // Incremental: "rep" then "repo" reuses the cached matches.
+        let a = run("rep", &ctx, &cancel, &mut cache);
+        let b = run("repo", &ctx, &cancel, &mut cache);
+        let fresh = run("repo", &ctx, &cancel, &mut FileCache::default());
+        assert!(a.total_files >= b.total_files);
+        assert_eq!(b.items, fresh.items);
     }
 }

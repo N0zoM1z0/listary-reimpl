@@ -69,7 +69,7 @@ const USAGE: &str = "usage: (global option: --pinyin-table <cnmatch.bin>)
   lr index <folder>... -o <snapshot> [--skip <name>]... [--ntfs X:]...
   lr info <snapshot>
   lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>] [--files|--folders] [--low] [--json]
-  lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]
+  lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T] [--typing]
   lr batch <snapshot> <queries.txt> [--fuzzy] [-n N]    (JSON lines, oracle format)
   lr import-listary [<Listary Settings dir>] [--save]  (read-only import; --save writes our settings)";
 
@@ -265,6 +265,9 @@ fn cmd_bench(raw: &[String]) -> R {
     let rounds = a.num("--rounds", 5)?;
     let threads = a.num("--threads", default_threads())?;
     lr_matcher::warm_up();
+    if a.has("--typing") {
+        return bench_typing(&t, &a, &queries, threads, load_ms);
+    }
     let mut samples: Vec<f64> = Vec::new();
     println!("{:<24} {:>9} {:>10} {:>10}", "query", "matches", "best ms", "median ms");
     for q in &queries {
@@ -358,6 +361,39 @@ fn cmd_import(raw: &[String]) -> R {
         store.save_history(&history).map_err(|e| e.to_string())?;
         println!("saved to {}", store.dir().display());
     }
+    Ok(())
+}
+
+/// Simulate typing each query one char at a time; each keystroke refines
+/// the previous keystroke's matches when the query only grew.
+fn bench_typing(t: &FileTable, a: &Args, queries: &[String], threads: usize, load_ms: f64) -> R {
+    let mut samples: Vec<f64> = Vec::new();
+    let mut first: Vec<f64> = Vec::new();
+    for q in queries.iter().filter(|q| !q.contains(['\\', '/', ':'])) {
+        let chars: Vec<char> = q.chars().collect();
+        let mut prev: Option<(String, Vec<lr_index::EntryId>)> = None;
+        for k in 1..=chars.len() {
+            let typed: String = chars[..k].iter().collect();
+            let params = SearchParams { query: typed.clone(), ..params_from(a, &typed)? };
+            let t0 = Instant::now();
+            let subset = prev.as_ref().filter(|(p, _)| typed.starts_with(p.as_str())).map(|(_, ids)| ids.as_slice());
+            let (_, ids) = lr_search::search_ex(t, &params, threads, None, subset, true);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if k == 1 {
+                first.push(ms);
+            } else {
+                samples.push(ms);
+            }
+            prev = Some((typed, ids.unwrap_or_default()));
+        }
+    }
+    let pct = |v: &mut Vec<f64>, p: f64| {
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(0.0)
+    };
+    println!("{} entries, load {load_ms:.0} ms, {threads} threads", t.len());
+    println!("first keystroke:      p50 {:.2} ms, p99 {:.2} ms (n={})", pct(&mut first, 0.5), pct(&mut first, 0.99), first.len());
+    println!("following keystrokes: p50 {:.2} ms, p90 {:.2} ms, p99 {:.2} ms (n={})", pct(&mut samples, 0.5), pct(&mut samples, 0.9), pct(&mut samples, 0.99), samples.len());
     Ok(())
 }
 
