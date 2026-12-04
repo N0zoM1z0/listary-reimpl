@@ -39,7 +39,9 @@ pub fn post(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
 pub fn log(msg: &str) {
     use std::io::Write;
     if let Some(dir) = std::env::var_os("APPDATA") {
-        let p = std::path::Path::new(&dir).join("listary-reimpl").join("app.log");
+        let d = std::path::Path::new(&dir).join("listary-reimpl");
+        let _ = std::fs::create_dir_all(&d);
+        let p = d.join("app.log");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "[{}] {msg}", crate::portable::now());
         }

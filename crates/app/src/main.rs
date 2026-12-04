@@ -5,6 +5,7 @@
 //! listary-reimpl.exe            run in the tray (double Ctrl opens the launcher)
 //! listary-reimpl.exe --show     run and open the launcher immediately
 //! listary-reimpl.exe --screenshot out.png --query "text" [--dark] [--index snapshot]
+//! listary-reimpl.exe --selftest-quickswitch <folder>   (exit code 0 = pass)
 //! ```
 
 mod items;
@@ -28,6 +29,8 @@ mod quickswitch;
 mod render;
 #[cfg(windows)]
 mod screenshot;
+#[cfg(windows)]
+mod selftest;
 #[cfg(windows)]
 mod shellwin;
 #[cfg(windows)]

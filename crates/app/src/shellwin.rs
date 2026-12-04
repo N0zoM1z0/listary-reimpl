@@ -70,18 +70,49 @@ fn is_file_dialog(hwnd: HWND) -> bool {
     find_descendant(hwnd, "SHELLDLL_DefView").is_some() && file_name_edit(hwnd).is_some()
 }
 
-/// The dialog's file-name edit control (Vista-style combo id 0x47C, or
-/// legacy edit id 0x480).
-fn file_name_edit(dlg: HWND) -> Option<HWND> {
-    // SAFETY: plain lookups.
-    unsafe {
-        if let Ok(combo) = GetDlgItem(dlg, 0x47C) {
-            if let Some(edit) = find_descendant(combo, "Edit") {
-                return Some(edit);
-            }
-        }
-        GetDlgItem(dlg, 0x480).ok()
+/// Descendant (any depth) with control id `id`.
+fn find_by_id(parent: HWND, id: i32) -> Option<HWND> {
+    struct Ctx {
+        id: i32,
+        found: Option<HWND>,
     }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
+        // SAFETY: lp is the &mut Ctx passed below.
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        // SAFETY: plain query.
+        if unsafe { GetDlgCtrlID(hwnd) } == ctx.id {
+            ctx.found = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = Ctx { id, found: None };
+    // SAFETY: EnumChildWindows walks all descendants; callback used only during the call.
+    unsafe {
+        let _ = EnumChildWindows(parent, Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+/// The dialog's file-name edit control: inside the combo box with id
+/// 0x47C (nested under `DUIViewWndClassName` in Vista-style dialogs), or the
+/// legacy edit with id 0x480.
+fn file_name_edit(dlg: HWND) -> Option<HWND> {
+    // Save dialogs: FloatNotifySink > ComboBox (0x3E9) > Edit.
+    if let Some(sink) = find_descendant(dlg, "FloatNotifySink") {
+        if let Some(edit) = find_descendant(sink, "Edit") {
+            return Some(edit);
+        }
+    }
+    if let Some(combo) = find_by_id(dlg, 0x47C) {
+        if class_name(combo) == "Edit" {
+            return Some(combo);
+        }
+        if let Some(edit) = find_descendant(combo, "Edit") {
+            return Some(edit);
+        }
+    }
+    find_by_id(dlg, 0x480).filter(|h| class_name(*h) == "Edit")
 }
 
 /// Keyboard focus is in the item list (not in a rename box or address bar).

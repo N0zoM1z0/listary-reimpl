@@ -895,6 +895,11 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--screenshot") {
         return crate::screenshot::run(&args, i);
     }
+    if let Some(i) = args.iter().position(|a| a == "--selftest-quickswitch") {
+        let target = args.get(i + 1).cloned().unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+        let ok = crate::selftest::run(&target)?;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
 
     // Single instance: wake the running one instead.
     // SAFETY: named mutex lives for the process lifetime.
