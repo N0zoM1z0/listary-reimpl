@@ -17,5 +17,8 @@ lr-matcher.workspace = true
 lr-index.workspace = true
 lr-search.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+lr-ntfs.workspace = true
+
 [lints]
 workspace = true

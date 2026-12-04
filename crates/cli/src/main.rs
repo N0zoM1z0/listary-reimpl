@@ -65,7 +65,7 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "usage: (global option: --pinyin-table <cnmatch.bin>)
-  lr index <folder>... -o <snapshot> [--skip <name>]...
+  lr index <folder>... -o <snapshot> [--skip <name>]... [--ntfs X:]...
   lr info <snapshot>
   lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>] [--files|--folders] [--low] [--json]
   lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]
@@ -79,7 +79,7 @@ struct Args {
     flags: Vec<(String, Option<String>)>,
 }
 
-const VALUE_FLAGS: &[&str] = &["-o", "-n", "--skip", "--ext", "--in", "--rounds", "--threads"];
+const VALUE_FLAGS: &[&str] = &["-o", "-n", "--skip", "--ext", "--in", "--rounds", "--threads", "--ntfs"];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args, String> {
@@ -122,12 +122,16 @@ fn load(path: &str) -> Result<(FileTable, f64), String> {
 fn cmd_index(raw: &[String]) -> R {
     let a = Args::parse(raw)?;
     let out = a.get("-o").ok_or("missing -o <snapshot>")?;
-    if a.positional.is_empty() {
-        return Err("no folders given".into());
+    let volumes = a.all("--ntfs");
+    if a.positional.is_empty() && volumes.is_empty() {
+        return Err("no folders or --ntfs volumes given".into());
     }
     let opts = ScanOptions { skip_dirs: a.all("--skip") };
     let mut t = FileTable::new();
     let t0 = Instant::now();
+    for v in &volumes {
+        index_ntfs(&mut t, v, std::path::Path::new(out))?;
+    }
     for folder in &a.positional {
         let (_, s) = scan_folder(&mut t, &PathBuf::from(folder), &opts).map_err(|e| format!("{folder}: {e}"))?;
         eprintln!("{folder}: {} files, {} folders, {} unreadable", s.files, s.dirs, s.errors);
@@ -145,6 +149,37 @@ fn cmd_index(raw: &[String]) -> R {
         t1.elapsed().as_secs_f64() * 1e3
     );
     Ok(())
+}
+
+/// Index an NTFS volume from its MFT and store the journal cursor next to
+/// the snapshot (`<snapshot>.<letter>.lrvol`).
+#[cfg(windows)]
+fn index_ntfs(t: &mut FileTable, volume: &str, snapshot: &std::path::Path) -> R {
+    let letter = volume.chars().next().filter(char::is_ascii_alphabetic).ok_or("--ntfs expects a drive letter")?.to_ascii_uppercase();
+    let t0 = Instant::now();
+    let file = lr_ntfs::win::open_volume(letter).map_err(|e| format!("{letter}: {e}"))?;
+    let journal = lr_ntfs::win::query_journal(&file).map_err(|e| format!("{letter}: USN journal: {e}"))?;
+    let mut reader = lr_ntfs::mft::MftReader::open(&file).map_err(|e| format!("{letter}: {e}"))?;
+    let mut b = lr_ntfs::volume::VolumeBuilder::new(t, &format!("{letter}:"));
+    let summary = reader.for_each(|e| b.add(e)).map_err(|e| format!("{letter}: {e}"))?;
+    let mut vi = b.finish();
+    vi.journal_id = journal.journal_id;
+    vi.next_usn = journal.next_usn;
+    let state = snapshot.with_extension(format!("{letter}.lrvol"));
+    vi.save(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+    eprintln!(
+        "{letter}: {} entries from {} MFT records ({} corrupt) in {:.0} ms",
+        vi.len(),
+        summary.records,
+        summary.corrupt,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn index_ntfs(_t: &mut FileTable, _volume: &str, _snapshot: &std::path::Path) -> R {
+    Err("--ntfs is only available on Windows".into())
 }
 
 fn cmd_info(raw: &[String]) -> R {

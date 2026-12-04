@@ -182,6 +182,30 @@ impl FileTable {
         self.parent[i] = new_parent;
     }
 
+    /// Re-parent an entry without touching its name.
+    pub fn set_parent(&mut self, id: EntryId, parent: EntryId) {
+        self.parent[id as usize] = parent;
+    }
+
+    /// Live children of `dir` (linear scan of the parent column).
+    pub fn children(&self, dir: EntryId) -> Vec<EntryId> {
+        self.parent
+            .iter()
+            .enumerate()
+            .filter(|&(i, &p)| p == dir && self.flags[i] & flag::DELETED == 0)
+            .map(|(i, _)| i as EntryId)
+            .collect()
+    }
+
+    /// Child of `dir` named `name` (case-insensitive), if any.
+    pub fn child(&self, dir: EntryId, name: &str) -> Option<EntryId> {
+        self.parent
+            .iter()
+            .enumerate()
+            .find(|&(i, &p)| p == dir && self.flags[i] & flag::DELETED == 0 && eq_name(self.name(i as EntryId), name))
+            .map(|(i, _)| i as EntryId)
+    }
+
     pub fn set_meta(&mut self, id: EntryId, attrs: FileAttributes, mtime: u32) {
         let i = id as usize;
         self.attrs[i] = attrs.0;
@@ -332,7 +356,7 @@ impl FileTable {
         let rest = path[self.name(root).len()..].trim_start_matches(['\\', '/']);
         let mut cur = root;
         for comp in rest.split(['\\', '/']).filter(|c| !c.is_empty()) {
-            cur = self.live_ids().find(|&id| self.parent(id) == cur && self.name(id).eq_ignore_ascii_case(comp))?;
+            cur = self.child(cur, comp)?;
         }
         Some(cur)
     }
@@ -392,6 +416,11 @@ impl FileTable {
         self.names.shrink_to_fit();
         self.free.shrink_to_fit();
     }
+}
+
+/// Windows file names compare case-insensitively.
+fn eq_name(a: &str, b: &str) -> bool {
+    a.len() == b.len() && (a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase())
 }
 
 fn starts_with_path(path: &str, prefix: &str) -> bool {
