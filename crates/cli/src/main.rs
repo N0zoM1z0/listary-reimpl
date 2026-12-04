@@ -50,6 +50,7 @@ fn main() -> ExitCode {
         Some("search") => cmd_search(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
         Some("batch") => cmd_batch(&args[1..]),
+        Some("import-listary") => cmd_import(&args[1..]),
         _ => {
             eprintln!("{}", USAGE);
             return ExitCode::from(2);
@@ -69,7 +70,8 @@ const USAGE: &str = "usage: (global option: --pinyin-table <cnmatch.bin>)
   lr info <snapshot>
   lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>] [--files|--folders] [--low] [--json]
   lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]
-  lr batch <snapshot> <queries.txt> [--fuzzy] [-n N]    (JSON lines, oracle format)";
+  lr batch <snapshot> <queries.txt> [--fuzzy] [-n N]    (JSON lines, oracle format)
+  lr import-listary [<Listary Settings dir>] [--save]  (read-only import; --save writes our settings)";
 
 type R = Result<(), String>;
 
@@ -328,6 +330,33 @@ fn cmd_batch(raw: &[String]) -> R {
         }
         line.push_str("]}");
         println!("{line}");
+    }
+    Ok(())
+}
+
+/// Import a Listary profile into our settings (the profile is only read).
+fn cmd_import(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let dir = match a.positional.first() {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA not set; pass the Settings directory")?)
+            .join(r"Listary\UserProfile\Settings"),
+    };
+    let store = lr_settings::Store::default_location();
+    let mut settings = store.load_settings().map_err(|e| e.to_string())?;
+    let mut history = store.load_history().map_err(|e| e.to_string())?;
+    let r = lr_settings::import::import_listary(&dir, &mut settings, &mut history).map_err(|e| e.to_string())?;
+    println!(
+        "settings {}, search filters {}, web searches {}, commands {}, favorites {}, folder priorities {}, history paths {}",
+        r.settings, r.search_filters, r.web_searches, r.commands, r.favorites, r.folder_priorities, r.history_paths
+    );
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    if a.has("--save") {
+        store.save_settings(&settings).map_err(|e| e.to_string())?;
+        store.save_history(&history).map_err(|e| e.to_string())?;
+        println!("saved to {}", store.dir().display());
     }
     Ok(())
 }

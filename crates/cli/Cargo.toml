@@ -16,6 +16,7 @@ lr-core.workspace = true
 lr-matcher.workspace = true
 lr-index.workspace = true
 lr-search.workspace = true
+lr-settings.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 lr-ntfs.workspace = true

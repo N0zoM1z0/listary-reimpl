@@ -7,6 +7,7 @@ members = [
     "crates/search",
     "crates/ntfs",
     "crates/service",
+    "crates/settings",
     "crates/cli",
     "oracle",
 ]
@@ -24,6 +25,7 @@ lr-matcher = { path = "crates/matcher" }
 lr-index = { path = "crates/index" }
 lr-search = { path = "crates/search" }
 lr-ntfs = { path = "crates/ntfs" }
+lr-settings = { path = "crates/settings" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

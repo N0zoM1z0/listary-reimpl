@@ -1,0 +1,366 @@
+//! Settings model and built-in defaults.
+//!
+//! Items that the reference application also ships (search filters, web
+//! searches, favorites) keep its stable GUIDs so imported diffs (`Updates`,
+//! `Deletions`) apply to the same defaults.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub hotkeys: Hotkeys,
+    pub appearance: Appearance,
+    pub search: SearchSettings,
+    pub index: IndexSettings,
+    pub quick_switch: QuickSwitchSettings,
+    pub search_filters: Vec<SearchFilter>,
+    pub web_searches: Vec<WebSearch>,
+    pub commands: Vec<Command>,
+    pub favorites: Vec<Favorite>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    /// Main launcher hotkey: `"DoubleCtrl"` or a chord such as `"Alt+Space"`.
+    pub show_launcher: String,
+    /// Optional second hotkey opening the launcher in file-search mode.
+    pub show_file_search: String,
+    /// Jump the active file dialog to the current Explorer folder.
+    pub quick_switch: String,
+    /// Ignore double Ctrl while a full-screen app is in the foreground.
+    pub disable_double_ctrl_in_fullscreen: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+    /// Follow the Windows app theme.
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub theme: Theme,
+    pub hide_when_losing_focus: bool,
+    /// Remembered launcher position (screen pixels), if moved.
+    pub launcher_position: Option<(i32, i32)>,
+    pub max_visible_results: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchSettings {
+    /// Fuzzy instead of keyword matching for file names.
+    pub fuzzy: bool,
+    pub max_results: u32,
+    pub include_low_priority: bool,
+    /// Rank by priority + history instead of the raw match score.
+    pub use_combined_score: bool,
+    pub search_threads: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexSettings {
+    /// Index NTFS volumes from the MFT (needs `lr-service` when unelevated).
+    pub ntfs: bool,
+    /// Drive letters excluded from NTFS indexing.
+    pub disabled_volumes: Vec<char>,
+    pub custom_folders: Vec<CustomFolder>,
+    pub folder_priorities: Vec<FolderPriority>,
+    pub name_priorities: Vec<NamePriority>,
+    /// Folder names never descended into by the folder scanner.
+    pub skip_folder_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomFolder {
+    pub path: String,
+    /// Keep it current with change notifications.
+    #[serde(default = "yes")]
+    pub watch: bool,
+    /// Full rescan interval in minutes (0 = never).
+    #[serde(default)]
+    pub rescan_minutes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PriorityLevel {
+    Ignored,
+    Low,
+    Normal,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderPriority {
+    pub folder: String,
+    pub priority: PriorityLevel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamePriority {
+    /// File-name regular expression.
+    pub regex: String,
+    pub priority: PriorityLevel,
+    #[serde(default = "yes")]
+    pub apply_to_files: bool,
+    #[serde(default)]
+    pub apply_to_folders: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickSwitchSettings {
+    pub enabled: bool,
+    /// Jump a newly opened file dialog to the most recent Explorer folder.
+    pub auto_switch: bool,
+    /// Type in Explorer / file dialogs to search.
+    pub type_to_search: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    pub id: String,
+    pub name: String,
+    pub keyword: String,
+    #[serde(default = "yes")]
+    pub search_for_files: bool,
+    #[serde(default = "yes")]
+    pub search_for_folders: bool,
+    /// `;`-separated extensions without dots.
+    #[serde(default)]
+    pub extensions: String,
+    /// `;`-separated folders to restrict to.
+    #[serde(default)]
+    pub search_in_folders: String,
+    /// Prepended to the user's query.
+    #[serde(default)]
+    pub extra_query: String,
+    /// Only items modified within this many days.
+    #[serde(default)]
+    pub modified_within_days: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearch {
+    pub id: String,
+    pub keyword: String,
+    pub title: String,
+    /// Template with `{query}`; a URL without it is a plain site link.
+    pub url: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub keyword: String,
+    pub title: String,
+    /// Program or document to start; `{query}` in `parameters` is replaced.
+    pub path: String,
+    #[serde(default)]
+    pub parameters: String,
+    #[serde(default)]
+    pub working_directory: String,
+    #[serde(default)]
+    pub run_as_admin: bool,
+    /// Built-in action instead of a program (`options`, `rebuild`, `mkdir`, `touch`, `parent`).
+    #[serde(default)]
+    pub builtin: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            hotkeys: Hotkeys::default(),
+            appearance: Appearance::default(),
+            search: SearchSettings::default(),
+            index: IndexSettings::default(),
+            quick_switch: QuickSwitchSettings::default(),
+            search_filters: default_filters(),
+            web_searches: default_web_searches(),
+            commands: default_commands(),
+            favorites: Vec::new(),
+        }
+    }
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Hotkeys {
+            show_launcher: "DoubleCtrl".into(),
+            show_file_search: String::new(),
+            quick_switch: "Ctrl+G".into(),
+            disable_double_ctrl_in_fullscreen: true,
+        }
+    }
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Appearance { theme: Theme::System, hide_when_losing_focus: true, launcher_position: None, max_visible_results: 9 }
+    }
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        SearchSettings { fuzzy: false, max_results: 50, include_low_priority: false, use_combined_score: true, search_threads: 4 }
+    }
+}
+
+impl Default for IndexSettings {
+    fn default() -> Self {
+        IndexSettings {
+            ntfs: true,
+            disabled_volumes: Vec::new(),
+            custom_folders: Vec::new(),
+            folder_priorities: Vec::new(),
+            name_priorities: Vec::new(),
+            skip_folder_names: vec!["$Recycle.Bin".into(), "System Volume Information".into()],
+        }
+    }
+}
+
+impl Default for QuickSwitchSettings {
+    fn default() -> Self {
+        QuickSwitchSettings { enabled: true, auto_switch: true, type_to_search: true }
+    }
+}
+
+fn filter(id: &str, name: &str, keyword: &str, files: bool, folders: bool, extensions: &str) -> SearchFilter {
+    SearchFilter {
+        id: id.into(),
+        name: name.into(),
+        keyword: keyword.into(),
+        search_for_files: files,
+        search_for_folders: folders,
+        extensions: extensions.into(),
+        search_in_folders: String::new(),
+        extra_query: String::new(),
+        modified_within_days: None,
+    }
+}
+
+pub fn default_filters() -> Vec<SearchFilter> {
+    vec![
+        filter("7b3543f0-36aa-4065-afa5-ebf4bf68be93", "Folder", "folder", false, true, ""),
+        filter("1d14bae5-efbb-43f8-a360-cb787fed0990", "File", "file", true, false, ""),
+        filter(
+            "588a96b5-b583-41a0-8c8b-6f7f9557c079",
+            "Document",
+            "doc",
+            true,
+            false,
+            "c;chm;cpp;cs;csv;cxx;doc;docm;docx;dot;dotm;dotx;go;h;hpp;htm;html;hxx;ini;java;js;json;lua;md;mdb;mht;mhtml;odp;ods;odt;pdf;potm;potx;ppam;pps;ppsm;ppsx;ppt;pptm;pptx;py;rs;rtf;sldm;sldx;thmx;toml;ts;txt;vsd;wpd;wps;wri;xlam;xls;xlsb;xlsm;xlsx;xltm;xltx;xml;yaml;yml",
+        ),
+        filter(
+            "bf00a6f1-77d6-435c-b526-3fff6489bc36",
+            "Picture",
+            "pic",
+            true,
+            false,
+            "ani;avif;bmp;gif;heic;ico;jpe;jpeg;jpg;pcx;png;psd;raw;svg;tga;tif;tiff;webp;wmf",
+        ),
+        filter(
+            "d44bbf81-ec87-4dce-8451-eab928f1c0c8",
+            "Video",
+            "video",
+            true,
+            false,
+            "3g2;3gp;3gp2;3gpp;asf;avi;bik;divx;f4v;flv;m2ts;m2v;m4v;mkv;mov;mp4;mpe;mpeg;mpg;mts;ogm;ogv;rm;rmvb;swf;ts;vob;webm;wmv",
+        ),
+        filter(
+            "01a1d833-d8c2-42ab-bc8d-9b14eb6aab01",
+            "Audio",
+            "audio",
+            true,
+            false,
+            "aac;ac3;aif;aifc;aiff;amr;ape;au;cda;dts;fla;flac;m4a;mid;midi;mka;mp2;mp3;mpa;ogg;opus;ra;rmi;snd;wav;wma",
+        ),
+    ]
+}
+
+fn web(id: &str, keyword: &str, title: &str, url: &str) -> WebSearch {
+    WebSearch { id: id.into(), keyword: keyword.into(), title: title.into(), url: url.into(), enabled: true }
+}
+
+pub fn default_web_searches() -> Vec<WebSearch> {
+    vec![
+        web("web-google", "g", "Google", "https://www.google.com/search?q={query}"),
+        web("web-bing", "b", "Bing", "https://www.bing.com/search?q={query}"),
+        web("web-baidu", "bd", "Baidu", "https://www.baidu.com/s?wd={query}"),
+        web("web-wikipedia", "wiki", "Wikipedia", "https://en.wikipedia.org/wiki/Special:Search/{query}"),
+        web("web-youtube", "youtube", "YouTube", "https://www.youtube.com/results?search_query={query}"),
+        web("web-github", "gh", "GitHub", "https://github.com/search?q={query}"),
+        web("web-stackoverflow", "so", "Stack Overflow", "https://stackoverflow.com/search?q={query}"),
+        web("web-maps", "maps", "Google Maps", "https://maps.google.com/?q={query}"),
+        web("web-amazon", "amazon", "Amazon", "https://www.amazon.com/s?k={query}"),
+    ]
+}
+
+fn cmd(keyword: &str, title: &str, path: &str, parameters: &str, admin: bool) -> Command {
+    Command {
+        keyword: keyword.into(),
+        title: title.into(),
+        path: path.into(),
+        parameters: parameters.into(),
+        working_directory: String::new(),
+        run_as_admin: admin,
+        builtin: None,
+    }
+}
+
+fn builtin(keyword: &str, title: &str, action: &str) -> Command {
+    Command { builtin: Some(action.into()), ..cmd(keyword, title, "", "", false) }
+}
+
+pub fn default_commands() -> Vec<Command> {
+    vec![
+        cmd("cmd", "Command Prompt", "cmd.exe", "", false),
+        cmd("cmda", "Command Prompt (Administrator)", "cmd.exe", "", true),
+        cmd("psh", "PowerShell", "powershell.exe", "", false),
+        cmd("psha", "PowerShell (Administrator)", "powershell.exe", "", true),
+        cmd("notepad", "Notepad", "notepad.exe", "", false),
+        cmd("hosts", "Edit hosts file", "notepad.exe", r"%SystemRoot%\System32\drivers\etc\hosts", true),
+        cmd("connections", "Network Connections", "control.exe", "ncpa.cpl", false),
+        cmd("uninstall", "Uninstall a Program", "control.exe", "appwiz.cpl", false),
+        cmd("reboot", "Restart Computer", "shutdown.exe", "/r /t 0", false),
+        cmd("shutdown", "Shut Down Computer", "shutdown.exe", "/s /t 0", false),
+        builtin("opt", "listary-reimpl Options", "options"),
+        builtin("rebuild", "Rebuild File Index", "rebuild"),
+        builtin("mkdir", "New Folder in Current Folder", "mkdir"),
+        builtin("touch", "New File in Current Folder", "touch"),
+        builtin("..", "Parent Folder", "parent"),
+    ]
+}
+
+impl Settings {
+    pub fn filter(&self, keyword: &str) -> Option<&SearchFilter> {
+        self.search_filters.iter().find(|f| f.keyword.eq_ignore_ascii_case(keyword))
+    }
+
+    pub fn web_search(&self, keyword: &str) -> Option<&WebSearch> {
+        self.web_searches.iter().find(|w| w.enabled && w.keyword.eq_ignore_ascii_case(keyword))
+    }
+
+    pub fn command(&self, keyword: &str) -> Option<&Command> {
+        self.commands.iter().find(|c| c.keyword.eq_ignore_ascii_case(keyword))
+    }
+}
