@@ -1,0 +1,39 @@
+# Performance Baseline
+
+## Reference (Listary 6.3.6.99, measured on the development machine)
+
+| Metric | Value |
+| --- | ---: |
+| `Listary.exe` private bytes (steady state, ~1.1 M entries) | ~803 MB |
+| `Listary.Service.exe` private bytes | ~17.5 MB |
+| On-disk index (RocksDB + WAL + `DiskIndex.db`) | ~500 MB |
+| Engine query latency on an 8 k-entry folder index | 0.7–10 ms |
+| Folder indexer, 8 001 entries, cold / warm cache | 88 s / 4.8 s |
+
+## listary-reimpl
+
+`lr bench` over a 1 050 963-entry snapshot (`/usr` + a source tree, Linux,
+release build, 4 worker threads, `tools/bench/queries.txt`, 5 rounds each):
+
+| Metric | Keyword | Fuzzy |
+| --- | ---: | ---: |
+| p50 | 6.9 ms | 8.5 ms |
+| p90 | 14.7 ms | 23.0 ms |
+| p99 | 19.1 ms | 29.3 ms |
+
+Worst cases are 1–2 letter queries matching most of the index (`a`: 597 k
+matches). Index footprint for the same 1.05 M entries: **43 MiB** in memory,
+43 MiB snapshot, snapshot load 80–110 ms, process RSS 47 MB while indexing.
+
+Synthetic 8 001-entry corpus (Windows): 0.3 MiB in memory, indexed in 5.5 s
+over a cold `/mnt/c` cache.
+
+## Targets
+
+| Metric | Target |
+| --- | ---: |
+| Private memory, ~1–2 M entries | < 80 MB |
+| On-disk index | < 60 MB |
+| Keystroke → results (p99, incremental) | < 16 ms |
+| Hotkey → visible window | < 30 ms |
+| Cold start → tray | < 150 ms |

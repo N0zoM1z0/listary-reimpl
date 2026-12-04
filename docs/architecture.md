@@ -1,0 +1,58 @@
+# Architecture
+
+## Process model
+
+```text
+ ┌──────────────────────────── lr.exe / listary-reimpl.exe (user, unelevated) ───┐
+ │  ui (Win32 + Direct2D/DirectWrite)   tray · hotkeys · search bar · menus      │
+ │  app: launcher sources (files, apps, commands, web) · quick switch · settings │
+ │  search ── index (columnar FileTable) ◄── ntfs (MFT + USN) / folder scanner   │
+ └───────────────▲────────────────────────────────────────────────────────────────┘
+                 │ named pipe: "give me read handles for volume X:"
+ ┌───────────────┴──────── lr-service (SYSTEM, optional) ────────┐
+ │ opens \\.\X: and X:\$MFT read-only, DuplicateHandle → client   │
+ └────────────────────────────────────────────────────────────────┘
+```
+
+The engine runs in-process: no IPC, no serialization between UI and
+search. Without the service the app falls back to folder scanning plus
+`ReadDirectoryChangesW`.
+
+## Crates
+
+```text
+lr-core      shared types: FileAttributes, Priority, time, errors
+lr-matcher   fold table, pinyin table, prefilter masks, keyword/fuzzy matchers
+lr-index     FileTable (struct-of-arrays), folder scanner, snapshot, priority rules
+lr-search    query parser, pruned parallel scan, result pages
+lr-ntfs      (Windows) volume enumeration, MFT enumeration, USN journal tail
+lr-service   (Windows) elevated volume-handle broker
+lr-settings  settings model, JSON storage, import of the reference profile
+lr-cli       `lr` headless tool: index, search, batch, bench
+lr-app       (Windows) the desktop application
+lr-oracle    (Windows) differential harness for the reference engine
+```
+
+Everything above `lr-ntfs`/`lr-service`/`lr-app` is OS-independent and
+tested on Linux; Windows crates are cross-compiled from WSL2 with
+`x86_64-pc-windows-gnu`.
+
+## Data layout
+
+`FileTable` keeps one row per file or folder in parallel columns (mask,
+parent, name offset/length, flags, attributes, mtime, priority) plus one
+UTF-8 name arena: ~25 bytes + name per entry. Roots are rows whose name is
+a full path. A scan reads the mask column first and touches names only for
+entries that can match. Snapshots write the columns back to back and load
+with a few large reads; masks are rebuilt when the pinyin table changed.
+
+## Mapping to the reference
+
+| Reference | Replacement |
+| --- | --- |
+| `listary_engine.dll` (Rust, RocksDB, uniffi) | `lr-index` + `lr-search` + `lr-ntfs`, in-process |
+| `Listary.exe` (WPF) | `lr-app` (Win32/Direct2D) |
+| `Listary.Service.exe` (WCF, SYSTEM) | `lr-service` (named pipe, read-only volume handles) |
+| `ListaryHook*.dll` + hosts (injection) | out-of-process WinEvent + UI Automation; injection only if needed |
+| `cnmatch.bin` | built-in table from pinyin-data + curated heteronyms (optional: read installed `cnmatch.bin`) |
+| RudderStack / Sentry / AutoUpdater | not implemented |

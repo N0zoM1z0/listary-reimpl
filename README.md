@@ -29,6 +29,11 @@ listary-reimpl keeps everything native and in one process:
 | On-disk index | ~500 MB | < 60 MB |
 | Keystroke → frame (p99) | TBD | < 16 ms |
 
+Already measured (`docs/performance-baseline.md`): 1.05 M entries take
+**43 MiB** in memory and on disk; keyword queries run at p50 6.9 ms over the
+whole index. Scores match the reference engine exactly in keyword mode and
+on 33/35 fuzzy queries (`scripts/oracle-diff.sh`).
+
 ## Workspace
 
 ```text
@@ -36,6 +41,8 @@ crates/
   core/      lr-core     shared types: attributes, priorities, time, errors
   matcher/   lr-matcher  keyword / fuzzy / pinyin matchers + prefilter masks
   index/     lr-index    columnar in-memory file table, folder scan, snapshots
+  search/    lr-search   query parser, pruned parallel scan, result pages
+  cli/       lr-cli      `lr` tool: index, search, batch, bench
 oracle/                  differential harness driving the reference engine DLL
 tools/
   ilspy/  ida/  proto/   reverse-engineering helpers (outputs stay in re-cache/)
@@ -43,8 +50,25 @@ scripts/                 WSL2 wrappers (ilspy dump, headless IDA, Windows builds
 docs/                    architecture, binary inventory, RE specifications
 ```
 
-More crates (search, ntfs, shell, ui, hook, service, app) land as the
-roadmap progresses; see [ROADMAP.md](ROADMAP.md).
+More crates (ntfs, service, settings, app) land as the roadmap
+progresses; see [ROADMAP.md](ROADMAP.md) and [docs/architecture.md](docs/architecture.md).
+
+## Usage
+
+```bash
+lr index /data D:\Projects -o index.lrix      # build a snapshot
+lr search index.lrix "annual report"           # keyword search (query syntax: a\ b\ name, x:\, doc:)
+lr search index.lrix vsc --fuzzy               # fuzzy / acronym / pinyin search
+lr bench index.lrix tools/bench/queries.txt    # latency percentiles
+```
+
+## Documentation
+
+- [Roadmap](ROADMAP.md) — phases P0–P5 and their gates
+- [Architecture](docs/architecture.md) — process model, crates, data layout
+- [Binary inventory](docs/binary-inventory.md) — pinned reference build
+- [Performance baseline](docs/performance-baseline.md)
+- [Reverse-engineering notes](docs/reverse-engineering/README.md) — engine API, scoring model, telemetry, Pro gating, query grammar and settings
 
 ## Build
 
