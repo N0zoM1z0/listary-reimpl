@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/matcher",
+    "crates/index",
 ]
 
 [workspace.package]

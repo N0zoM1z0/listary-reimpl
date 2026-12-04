@@ -1,0 +1,16 @@
+[package]
+name = "lr-index"
+description = "Compact columnar in-memory file index with folder scanning and fast snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lr-core.workspace = true
+lr-matcher.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+
+[lints]
+workspace = true
