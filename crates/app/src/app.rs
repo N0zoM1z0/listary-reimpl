@@ -409,7 +409,7 @@ impl App {
         self.context = over;
         let fg = if over.0.is_null() { shellwin::foreground() } else { over };
         self.context_folder = shellwin::current_folder(fg);
-        if self.context.0.is_null() && matches!(shellwin::classify(fg), WindowKind::Explorer | WindowKind::FileDialog) {
+        if self.context.0.is_null() && matches!(shellwin::classify(fg), WindowKind::Explorer | WindowKind::FileDialog | WindowKind::External(_)) {
             self.context = fg;
         }
         self.apply_theme();
@@ -859,6 +859,7 @@ fn on_key(hwnd: HWND, vk: u16) {
 impl App {
     pub fn apply_settings(&mut self) {
         let s = self.shared.settings.read().unwrap().clone();
+        shellwin::set_integrations(s.integrations.clone());
         hotkey::reconfigure(&hotkey_config(&s));
         register_hotkeys(self.hwnd, &s);
         self.apply_theme();
@@ -926,6 +927,7 @@ pub fn run() -> windows::core::Result<()> {
         lr_matcher::pinyin::PinyinTable::install(table);
     }
     lr_matcher::warm_up();
+    shellwin::set_integrations(settings.integrations.clone());
     let index = IndexService::start(store.clone(), settings.clone());
     let shared = Arc::new(Shared {
         index,

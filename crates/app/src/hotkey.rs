@@ -142,6 +142,7 @@ fn handle(vk: u32, time: u32, down: bool) -> bool {
         if is_letter_or_digit {
             let fg = shellwin::foreground();
             if matches!(shellwin::classify(fg), WindowKind::Explorer | WindowKind::FileDialog) && shellwin::focus_in_item_view(fg) {
+                // (Third-party file managers keep their own type-ahead.)
                 let ch = if (0x41..=0x5A).contains(&vk) { vk + 0x20 } else { vk };
                 crate::util::post(target(), WM_APP_TYPE_TO_SEARCH, ch as usize, fg.0 as isize);
                 return true;

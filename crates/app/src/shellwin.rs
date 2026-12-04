@@ -15,7 +15,16 @@ pub enum WindowKind {
     Explorer,
     FileDialog,
     Desktop,
+    /// A third-party file manager from `Settings::integrations` (index).
+    External(usize),
     Other,
+}
+
+static INTEGRATIONS: std::sync::RwLock<Vec<lr_settings::model::FileManagerIntegration>> = std::sync::RwLock::new(Vec::new());
+
+/// Replace the configured third-party file manager integrations.
+pub fn set_integrations(list: Vec<lr_settings::model::FileManagerIntegration>) {
+    *INTEGRATIONS.write().unwrap() = list.into_iter().filter(|i| i.enabled).collect();
 }
 
 pub fn foreground() -> HWND {
@@ -61,7 +70,12 @@ pub fn classify(hwnd: HWND) -> WindowKind {
         "CabinetWClass" | "ExploreWClass" => WindowKind::Explorer,
         "Progman" | "WorkerW" => WindowKind::Desktop,
         "#32770" if is_file_dialog(hwnd) => WindowKind::FileDialog,
-        _ => WindowKind::Other,
+        other => INTEGRATIONS
+            .read()
+            .unwrap()
+            .iter()
+            .position(|i| i.window_class.eq_ignore_ascii_case(other))
+            .map_or(WindowKind::Other, WindowKind::External),
     }
 }
 
@@ -289,13 +303,53 @@ pub fn dialog_choose_file(dlg: HWND, full_path: &str) -> bool {
     true
 }
 
-/// Navigate whatever `hwnd` is (Explorer or file dialog) to `path`.
+/// Navigate whatever `hwnd` is (Explorer, file dialog, integrated file
+/// manager) to `path`.
 pub fn navigate(hwnd: HWND, path: &str) -> bool {
     match classify(hwnd) {
         WindowKind::Explorer => explorer_navigate(hwnd, path),
         WindowKind::FileDialog => dialog_navigate(hwnd, path),
+        WindowKind::External(i) => {
+            let Some(integ) = INTEGRATIONS.read().unwrap().get(i).cloned() else { return false };
+            let exe = process_image(hwnd).unwrap_or_default();
+            run_command_line(&lr_settings::model::expand_navigate(&integ.navigate, path, &exe))
+        }
         _ => false,
     }
+}
+
+/// Full executable path of the process owning `hwnd`.
+fn process_image(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    // SAFETY: plain queries; the process handle is closed below.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Start `"program" args...` with the arguments passed through verbatim.
+fn run_command_line(cmd: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    let cmd = cmd.trim();
+    let (program, rest) = match cmd.strip_prefix('"') {
+        Some(r) => match r.split_once('"') {
+            Some((p, rest)) => (p.to_string(), rest.trim_start().to_string()),
+            None => return false,
+        },
+        None => match cmd.split_once(' ') {
+            Some((p, rest)) => (p.to_string(), rest.to_string()),
+            None => (cmd.to_string(), String::new()),
+        },
+    };
+    std::process::Command::new(program).raw_arg(rest).spawn().is_ok()
 }
 
 /// Folder that "current folder" commands (mkdir, touch, ..) act on.

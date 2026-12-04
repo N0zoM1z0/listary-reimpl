@@ -18,6 +18,40 @@ pub struct Settings {
     pub web_searches: Vec<WebSearch>,
     pub commands: Vec<Command>,
     pub favorites: Vec<Favorite>,
+    /// Third-party file managers Quick Switch and type-to-search can drive.
+    pub integrations: Vec<FileManagerIntegration>,
+}
+
+/// A file manager driven through its command line.
+///
+/// `navigate` is a command line template: `{path}` is the folder to open,
+/// `{exe}` the full path of the window's process executable and `{exe_dir}`
+/// its directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileManagerIntegration {
+    pub name: String,
+    /// Top-level window class of the file manager.
+    pub window_class: String,
+    pub navigate: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+pub fn default_integrations() -> Vec<FileManagerIntegration> {
+    vec![
+        FileManagerIntegration {
+            name: "Total Commander".into(),
+            window_class: "TTOTAL_CMD".into(),
+            navigate: r#""{exe}" /O /S /L="{path}""#.into(),
+            enabled: true,
+        },
+        FileManagerIntegration {
+            name: "Directory Opus".into(),
+            window_class: "dopus.lister".into(),
+            navigate: r#""{exe_dir}\dopusrt.exe" /acmd Go "{path}""#.into(),
+            enabled: true,
+        },
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +232,7 @@ impl Default for Settings {
             web_searches: default_web_searches(),
             commands: default_commands(),
             favorites: Vec::new(),
+            integrations: default_integrations(),
         }
     }
 }
@@ -256,6 +291,12 @@ fn filter(id: &str, name: &str, keyword: &str, files: bool, folders: bool, exten
         extra_query: String::new(),
         modified_within_days: None,
     }
+}
+
+/// Expand a [`FileManagerIntegration::navigate`] template.
+pub fn expand_navigate(template: &str, path: &str, exe: &str) -> String {
+    let exe_dir = exe.rsplit_once(['\\', '/']).map_or("", |(d, _)| d);
+    template.replace("{exe_dir}", exe_dir).replace("{exe}", exe).replace("{path}", path.trim_end_matches('\\'))
 }
 
 pub fn default_filters() -> Vec<SearchFilter> {
@@ -360,7 +401,25 @@ impl Settings {
         self.web_searches.iter().find(|w| w.enabled && w.keyword.eq_ignore_ascii_case(keyword))
     }
 
+    pub fn integration(&self, window_class: &str) -> Option<&FileManagerIntegration> {
+        self.integrations.iter().find(|i| i.enabled && i.window_class.eq_ignore_ascii_case(window_class))
+    }
+
     pub fn command(&self, keyword: &str) -> Option<&Command> {
         self.commands.iter().find(|c| c.keyword.eq_ignore_ascii_case(keyword))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integration_templates() {
+        let s = Settings::default();
+        let tc = s.integration("ttotal_cmd").unwrap();
+        assert_eq!(expand_navigate(&tc.navigate, r"D:\Work\", r"C:\TC\TOTALCMD64.EXE"), r#""C:\TC\TOTALCMD64.EXE" /O /S /L="D:\Work""#);
+        let dopus = s.integration("dopus.lister").unwrap();
+        assert_eq!(expand_navigate(&dopus.navigate, r"D:\Work", r"C:\GPSoftware\Directory Opus\dopus.exe"), r#""C:\GPSoftware\Directory Opus\dopusrt.exe" /acmd Go "D:\Work""#);
     }
 }
