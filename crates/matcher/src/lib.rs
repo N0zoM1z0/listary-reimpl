@@ -90,6 +90,37 @@ impl Matcher {
         self.mask & !name_mask == 0
     }
 
+    /// Exact match test; cheaper than [`Self::score`] for fuzzy queries.
+    #[inline]
+    pub fn is_match(&self, name: &str) -> bool {
+        if self.empty {
+            return true;
+        }
+        match &self.inner {
+            Inner::Keyword(k) => with_text(name, |t| k.score(t).is_some(), |t| k.score(t).is_some()),
+            Inner::Fuzzy(f) => with_text(name, |t| f.is_match(t), |t| f.is_match(t)),
+        }
+    }
+
+    /// Upper bound of [`Self::score`] over names of `name_chars` chars, for
+    /// skipping the scorer when a candidate cannot reach the current top-K.
+    #[inline]
+    pub fn upper_bound(&self, name_chars: usize) -> i32 {
+        if self.empty {
+            return -(name_chars as i32) * 10;
+        }
+        match &self.inner {
+            Inner::Keyword(k) => k.upper_bound(name_chars),
+            Inner::Fuzzy(f) => f.upper_bound(name_chars),
+        }
+    }
+
+    /// Whether [`Self::is_match`] is much cheaper than scoring.
+    #[inline]
+    pub fn cheap_match_test(&self) -> bool {
+        matches!(self.inner, Inner::Fuzzy(_))
+    }
+
     /// Score `name`, `None` if it does not match.
     #[inline]
     pub fn score(&self, name: &str) -> Option<i32> {
@@ -134,5 +165,23 @@ mod tests {
         let f = Matcher::new("vsc", MatcherKind::Fuzzy);
         let hit = f.find("Visual Studio Code.lnk").unwrap();
         assert_eq!(hit.ranges, vec![0..1, 7..8, 14..15]);
+    }
+
+    #[test]
+    fn bounds_hold() {
+        let names = ["Visual Studio Code.lnk", "vsc", "a_v_s_c", "中国vsc", "VSCode", "v.s.c"];
+        for kind in [MatcherKind::Fuzzy, MatcherKind::Keyword] {
+            for q in ["vsc", "v", "code", "."] {
+                let m = Matcher::new(q, kind);
+                for n in names {
+                    if let Some(s) = m.score(n) {
+                        assert!(s <= m.upper_bound(n.chars().count()), "{q:?} {n:?} {s}");
+                        assert!(m.is_match(n));
+                    } else {
+                        assert!(!m.is_match(n), "{q:?} {n:?}");
+                    }
+                }
+            }
+        }
     }
 }

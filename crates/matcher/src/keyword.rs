@@ -56,6 +56,13 @@ impl KeywordMatcher {
         self.keywords.iter().flat_map(|k| k.chars.iter().copied())
     }
 
+    /// Upper bound of [`Self::score`] for any name of `name_chars` chars.
+    #[inline]
+    pub fn upper_bound(&self, name_chars: usize) -> i32 {
+        let sum: i32 = self.keywords.iter().map(|k| 1000 * k.chars.len() as i32).sum();
+        (sum - name_chars as i32 * 10).max(1)
+    }
+
     #[inline]
     pub fn score<T: Text + ?Sized>(&self, t: &T) -> Option<i32> {
         self.run(t, None)
@@ -88,6 +95,9 @@ fn find<T: Text + ?Sized>(kw: &Keyword, t: &T) -> Option<(usize, usize)> {
     let q = &kw.chars[..];
     let m = q.len();
     let n = t.len();
+    if let Some(bytes) = t.ascii_bytes() {
+        return find_ascii(q, bytes).map(|i| (i, m));
+    }
     if t.plain_only() {
         if m > n {
             return None;
@@ -117,6 +127,28 @@ fn find<T: Text + ?Sized>(kw: &Keyword, t: &T) -> Option<(usize, usize)> {
             reach = next & !(1 << m);
             p += 1;
         }
+    }
+    None
+}
+
+/// Case-insensitive substring search over ASCII bytes: `memchr2` finds
+/// candidate first bytes (either case), then the rest is compared folded.
+#[inline]
+fn find_ascii(q: &[char], hay: &[u8]) -> Option<usize> {
+    let m = q.len();
+    if m > hay.len() || !q.iter().all(char::is_ascii) {
+        return None;
+    }
+    let first = q[0] as u8;
+    let upper = first.to_ascii_uppercase();
+    let last_start = hay.len() - m;
+    let mut from = 0;
+    while from <= last_start {
+        let i = from + memchr::memchr2(first, upper, &hay[from..=last_start])?;
+        if q[1..].iter().zip(&hay[i + 1..i + m]).all(|(&c, &b)| b.to_ascii_lowercase() == c as u8) {
+            return Some(i);
+        }
+        from = i + 1;
     }
     None
 }

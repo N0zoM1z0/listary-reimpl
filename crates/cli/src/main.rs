@@ -1,0 +1,239 @@
+//! `lr` — headless index / search / benchmark tool.
+//!
+//! ```text
+//! lr index <folder>... -o <snapshot> [--skip <name>]...
+//! lr info <snapshot>
+//! lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>]
+//!                              [--files|--folders] [--low] [--json]
+//! lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]
+//! ```
+//!
+//! `--json` prints one JSON object per hit (consumed by the oracle diff
+//! tooling). Queries go through the same parser as the UI (`doc\ report`,
+//! `c:\ notes`).
+
+mod json;
+
+use lr_index::{FileTable, ScanOptions, scan_folder};
+use lr_matcher::MatcherKind;
+use lr_search::{SearchParams, SortBy, default_threads, page, parse, search};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("index") => cmd_index(&args[1..]),
+        Some("info") => cmd_info(&args[1..]),
+        Some("search") => cmd_search(&args[1..]),
+        Some("bench") => cmd_bench(&args[1..]),
+        _ => {
+            eprintln!("{}", USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const USAGE: &str = "usage:
+  lr index <folder>... -o <snapshot> [--skip <name>]...
+  lr info <snapshot>
+  lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>] [--files|--folders] [--low] [--json]
+  lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]";
+
+type R = Result<(), String>;
+
+/// Minimal flag parser: positionals plus `--flag [value]`.
+struct Args {
+    positional: Vec<String>,
+    flags: Vec<(String, Option<String>)>,
+}
+
+const VALUE_FLAGS: &[&str] = &["-o", "-n", "--skip", "--ext", "--in", "--rounds", "--threads"];
+
+impl Args {
+    fn parse(raw: &[String]) -> Result<Args, String> {
+        let mut a = Args { positional: Vec::new(), flags: Vec::new() };
+        let mut it = raw.iter();
+        while let Some(s) = it.next() {
+            if s.starts_with('-') && s.len() > 1 {
+                if VALUE_FLAGS.contains(&s.as_str()) {
+                    let v = it.next().ok_or_else(|| format!("{s} needs a value"))?;
+                    a.flags.push((s.clone(), Some(v.clone())));
+                } else {
+                    a.flags.push((s.clone(), None));
+                }
+            } else {
+                a.positional.push(s.clone());
+            }
+        }
+        Ok(a)
+    }
+    fn has(&self, f: &str) -> bool {
+        self.flags.iter().any(|(k, _)| k == f)
+    }
+    fn get(&self, f: &str) -> Option<&str> {
+        self.flags.iter().rev().find(|(k, _)| k == f).and_then(|(_, v)| v.as_deref())
+    }
+    fn all(&self, f: &str) -> Vec<String> {
+        self.flags.iter().filter(|(k, _)| k == f).filter_map(|(_, v)| v.clone()).collect()
+    }
+    fn num(&self, f: &str, default: usize) -> Result<usize, String> {
+        self.get(f).map_or(Ok(default), |v| v.parse().map_err(|_| format!("{f}: not a number: {v}")))
+    }
+}
+
+fn load(path: &str) -> Result<(FileTable, f64), String> {
+    let t0 = Instant::now();
+    let t = FileTable::load(&PathBuf::from(path)).map_err(|e| format!("{path}: {e}"))?;
+    Ok((t, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+fn cmd_index(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let out = a.get("-o").ok_or("missing -o <snapshot>")?;
+    if a.positional.is_empty() {
+        return Err("no folders given".into());
+    }
+    let opts = ScanOptions { skip_dirs: a.all("--skip") };
+    let mut t = FileTable::new();
+    let t0 = Instant::now();
+    for folder in &a.positional {
+        let (_, s) = scan_folder(&mut t, &PathBuf::from(folder), &opts).map_err(|e| format!("{folder}: {e}"))?;
+        eprintln!("{folder}: {} files, {} folders, {} unreadable", s.files, s.dirs, s.errors);
+    }
+    let scan_ms = t0.elapsed().as_secs_f64() * 1e3;
+    t.shrink_to_fit();
+    let t1 = Instant::now();
+    t.save(&PathBuf::from(out)).map_err(|e| e.to_string())?;
+    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "{} entries in {scan_ms:.0} ms; {:.1} MiB in memory; snapshot {:.1} MiB written in {:.0} ms",
+        t.len(),
+        t.memory_bytes() as f64 / 1048576.0,
+        size as f64 / 1048576.0,
+        t1.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
+}
+
+fn cmd_info(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let path = a.positional.first().ok_or("missing <snapshot>")?;
+    let (t, ms) = load(path)?;
+    let dirs = t.live_ids().filter(|&i| t.is_dir(i)).count();
+    println!("entries: {} ({} folders, {} files)", t.len(), dirs, t.len() - dirs);
+    println!("roots:");
+    for r in t.roots() {
+        println!("  {}", t.name(r));
+    }
+    println!("memory: {:.1} MiB, load: {ms:.1} ms", t.memory_bytes() as f64 / 1048576.0);
+    Ok(())
+}
+
+/// Build engine parameters from a user query string.
+fn params_from(a: &Args, query: &str) -> Result<SearchParams, String> {
+    let kind = if a.has("--fuzzy") { MatcherKind::Fuzzy } else { MatcherKind::Keyword };
+    let q = parse(query);
+    let mut only_in_paths = a.all("--in");
+    if let Some(d) = &q.drive_root {
+        only_in_paths.push(d.clone());
+    }
+    Ok(SearchParams {
+        query: q.name_query,
+        kind,
+        max_results: a.num("-n", 20)?,
+        only_in_paths,
+        folder_parts: q.folder_parts.into_iter().map(|g| g.into_iter().map(|s| (s, MatcherKind::Keyword)).collect()).collect(),
+        search_files: !a.has("--folders"),
+        search_folders: !a.has("--files"),
+        include_low_priority: a.has("--low"),
+        extensions: a.get("--ext").map(|e| e.split(';').map(str::to_string).collect()).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+fn cmd_search(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let (path, query) = match &a.positional[..] {
+        [p, q, ..] => (p, q),
+        _ => return Err("usage: lr search <snapshot> <query>".into()),
+    };
+    let (t, load_ms) = load(path)?;
+    let params = params_from(&a, query)?;
+    lr_matcher::warm_up();
+    let threads = a.num("--threads", default_threads())?;
+    let t0 = Instant::now();
+    let mut out = search(&t, &params, threads, None);
+    let search_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let n = out.hits.len();
+    let details = page(&t, &mut out.hits, SortBy::Score, true, 0, n);
+    if a.has("--json") {
+        for d in &details {
+            println!("{}", json::detail(d));
+        }
+    } else {
+        for d in &details {
+            println!("{:>7}  {}{}", d.match_score, d.path, if d.is_folder { "\\" } else { "" });
+        }
+    }
+    eprintln!("{} of {} matches; search {search_ms:.2} ms (load {load_ms:.0} ms, {threads} threads)", n, out.total);
+    Ok(())
+}
+
+fn cmd_bench(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let (path, qfile) = match &a.positional[..] {
+        [p, q, ..] => (p, q),
+        _ => return Err("usage: lr bench <snapshot> <queries.txt>".into()),
+    };
+    let (t, load_ms) = load(path)?;
+    let queries: Vec<String> = std::fs::read_to_string(qfile)
+        .map_err(|e| format!("{qfile}: {e}"))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let rounds = a.num("--rounds", 5)?;
+    let threads = a.num("--threads", default_threads())?;
+    lr_matcher::warm_up();
+    let mut samples: Vec<f64> = Vec::new();
+    println!("{:<24} {:>9} {:>10} {:>10}", "query", "matches", "best ms", "median ms");
+    for q in &queries {
+        let params = params_from(&a, q)?;
+        let mut times = Vec::with_capacity(rounds);
+        let mut total = 0;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let out = search(&t, &params, threads, None);
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+            total = out.total;
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{:<24} {:>9} {:>10.2} {:>10.2}", truncate(q, 24), total, times[0], times[times.len() / 2]);
+        samples.extend(times);
+    }
+    samples.sort_by(f64::total_cmp);
+    let pct = |p: f64| samples[((samples.len() - 1) as f64 * p) as usize];
+    println!(
+        "\n{} entries, load {load_ms:.0} ms, {threads} threads: p50 {:.2} ms, p90 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+        t.len(),
+        pct(0.5),
+        pct(0.9),
+        pct(0.99),
+        samples[samples.len() - 1]
+    );
+    Ok(())
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).chain(['…']).collect() }
+}

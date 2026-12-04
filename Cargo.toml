@@ -4,6 +4,8 @@ members = [
     "crates/core",
     "crates/matcher",
     "crates/index",
+    "crates/search",
+    "crates/cli",
 ]
 
 [workspace.package]

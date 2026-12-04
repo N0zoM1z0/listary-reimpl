@@ -1,0 +1,18 @@
+# Mixed query set for `lr bench`: short prefixes, words, multi-keyword,
+# path-style, extension-ish and pinyin.
+a
+re
+lib
+main
+config
+readme
+python3
+test util
+src\ main
+usr/ share/ icons
+libc so
+pyc
+zg
+zhongguo
+x86 64
+th06

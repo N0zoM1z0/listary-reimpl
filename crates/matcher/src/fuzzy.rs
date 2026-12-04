@@ -63,6 +63,30 @@ impl FuzzyMatcher {
         &self.query
     }
 
+    /// Exact match test without scoring. Cheap for plain text (greedy
+    /// subsequence); Han text needs the DP because of pinyin choices.
+    #[inline]
+    pub fn is_match<T: Text + ?Sized>(&self, t: &T) -> bool {
+        if self.query.is_empty() {
+            return true;
+        }
+        if t.plain_only() {
+            return !t.is_empty() && plain_subsequence(&self.query, t);
+        }
+        self.score(t).is_some()
+    }
+
+    /// Upper bound of [`Self::score`] for any name of `name_chars` chars.
+    /// Every match path pays at least one word entry unless the whole query
+    /// is separators, which match for free.
+    #[inline]
+    pub fn upper_bound(&self, name_chars: usize) -> i32 {
+        let m = self.query.len() as i32;
+        let base = m * 1000 - name_chars as i32 * 10;
+        let entry = if self.query.iter().all(|&c| is_separator(c)) { 0 } else { WORD_ENTRY.min(ACRONYM_BASE) };
+        (base - entry).max(1)
+    }
+
     /// Score `t`, or `None` when the query is not a subsequence.
     #[inline]
     pub fn score<T: Text + ?Sized>(&self, t: &T) -> Option<i32> {

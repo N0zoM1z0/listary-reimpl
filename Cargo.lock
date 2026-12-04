@@ -12,6 +12,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lr-cli"
+version = "0.1.0"
+dependencies = [
+ "lr-core",
+ "lr-index",
+ "lr-matcher",
+ "lr-search",
+]
+
+[[package]]
 name = "lr-core"
 version = "0.1.0"
 
@@ -28,8 +38,18 @@ dependencies = [
 name = "lr-matcher"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "pinyin",
  "unicode-normalization",
+]
+
+[[package]]
+name = "lr-search"
+version = "0.1.0"
+dependencies = [
+ "lr-core",
+ "lr-index",
+ "lr-matcher",
 ]
 
 [[package]]

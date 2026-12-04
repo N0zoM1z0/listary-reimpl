@@ -17,6 +17,11 @@ pub trait Text {
     fn folded(&self, i: usize) -> char;
     /// True when no char can carry a pinyin reading.
     fn plain_only(&self) -> bool;
+    /// The raw bytes when the text is pure ASCII (enables byte-level fast paths).
+    #[inline]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Zero-copy view over an ASCII name.
@@ -38,6 +43,10 @@ impl Text for AsciiText<'_> {
     #[inline]
     fn plain_only(&self) -> bool {
         true
+    }
+    #[inline]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        Some(self.0)
     }
 }
 

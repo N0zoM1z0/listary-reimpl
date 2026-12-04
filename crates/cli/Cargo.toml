@@ -1,0 +1,21 @@
+[package]
+name = "lr-cli"
+description = "Headless index/search/benchmark tool for listary-reimpl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lr"
+path = "src/main.rs"
+
+[dependencies]
+lr-core.workspace = true
+lr-matcher.workspace = true
+lr-index.workspace = true
+lr-search.workspace = true
+
+[lints]
+workspace = true
