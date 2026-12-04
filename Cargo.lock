@@ -44,6 +44,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lr-oracle"
+version = "0.1.0"
+
+[[package]]
 name = "lr-search"
 version = "0.1.0"
 dependencies = [

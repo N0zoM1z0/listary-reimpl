@@ -351,6 +351,18 @@ impl FileTable {
             + self.free.capacity() * 4
     }
 
+    /// Recompute the prefilter masks (all entries, or only non-ASCII names,
+    /// whose masks depend on the pinyin table).
+    pub fn recompute_masks(&mut self, include_ascii: bool) {
+        for i in 0..self.slots() {
+            let f = self.flags[i];
+            if f & flag::DELETED != 0 || (!include_ascii && f & flag::ASCII != 0) {
+                continue;
+            }
+            self.mask[i] = name_mask(self.name(i as EntryId));
+        }
+    }
+
     /// Rewrite the name arena without dead bytes when it pays off.
     pub fn compact_names(&mut self) {
         if self.dead_name_bytes < self.names.len() / 4 {

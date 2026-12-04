@@ -6,6 +6,7 @@ members = [
     "crates/index",
     "crates/search",
     "crates/cli",
+    "oracle",
 ]
 
 [workspace.package]

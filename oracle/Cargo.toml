@@ -1,0 +1,15 @@
+[package]
+name = "lr-oracle"
+description = "Differential oracle: drives the reference listary_engine.dll through its uniffi C ABI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lr-oracle"
+path = "src/main.rs"
+
+[lints]
+workspace = true

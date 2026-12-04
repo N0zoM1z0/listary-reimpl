@@ -4,7 +4,7 @@
 //! handful of large `read_exact` calls (no per-entry parsing):
 //!
 //! ```text
-//! "LRIX" u32 version  u32 endian-tag  u32 reserved
+//! "LRIX" u32 version  u32 endian-tag  u32 pinyin-table fingerprint
 //! u64 slots  u64 name_bytes  u64 free  u64 dead_name_bytes
 //! mask[u32] parent[u32] name_off[u32] name_len[u16] flags[u16]
 //! attrs[u32] mtime[u32] priority[u8] names[u8] free[u32]
@@ -82,7 +82,7 @@ impl FileTable {
             header.extend_from_slice(MAGIC);
             header.extend_from_slice(&VERSION.to_le_bytes());
             header.extend_from_slice(&ENDIAN_TAG.to_le_bytes());
-            header.extend_from_slice(&0u32.to_le_bytes());
+            header.extend_from_slice(&lr_matcher::pinyin::PinyinTable::global().fingerprint().to_le_bytes());
             for v in [self.slots(), self.names.len(), self.free.len(), self.dead_name_bytes] {
                 header.extend_from_slice(&(v as u64).to_le_bytes());
             }
@@ -123,7 +123,8 @@ impl FileTable {
         if slots > u32::MAX as usize || name_bytes > u32::MAX as usize || free > slots {
             return Err(Error::Format("corrupt snapshot header".into()));
         }
-        let t = FileTable {
+        let table_fp = u32_at(12);
+        let mut t = FileTable {
             mask: get(&mut r, &mut sum, slots)?,
             parent: get(&mut r, &mut sum, slots)?,
             name_off: get(&mut r, &mut sum, slots)?,
@@ -142,6 +143,11 @@ impl FileTable {
             return Err(Error::Format("snapshot checksum mismatch".into()));
         }
         t.validate()?;
+        // Name masks include pinyin letters; rebuild them for non-ASCII
+        // names if the snapshot was written with a different table.
+        if table_fp != lr_matcher::pinyin::PinyinTable::global().fingerprint() {
+            t.recompute_masks(false);
+        }
         Ok(t)
     }
 

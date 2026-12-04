@@ -5,11 +5,13 @@
 //! full syllable). The last keyword may also end in an incomplete syllable
 //! unless the query ends in whitespace — i.e. the user is still typing it.
 //!
-//! Scoring (the reference does not publish one for keyword mode; this is
-//! our own, calibrated against the oracle):
-//! `sum(1000 * keyword_len - 2 * start - entry) - 10 * name_len`, where
-//! `entry` is 0 at a word start and 300 otherwise. Keywords are tried
-//! longest first so mismatching names fail fast.
+//! Scoring, measured on the reference engine through the oracle:
+//! `1000 * query_chars - 10 * name_chars - sum(100 + 2 * byte_pos + entry)`
+//! over the keywords, where `query_chars` counts the whole trimmed query
+//! (inner spaces included), `byte_pos` is the UTF-8 offset where the
+//! keyword's first occurrence starts and `entry` is 300 unless that is a
+//! word start. Pinyin steps cost nothing extra in keyword mode. Keywords
+//! are tried longest first so mismatching names fail fast.
 
 use crate::fold::fold;
 use crate::step::steps;
@@ -18,6 +20,7 @@ use crate::text::{Text, is_word_start};
 /// Longest keyword evaluated (matches the reference's cap).
 pub const MAX_KEYWORD: usize = 50;
 const MID_WORD: i32 = 300;
+const PER_KEYWORD: i32 = 100;
 
 #[derive(Clone, Debug)]
 struct Keyword {
@@ -28,6 +31,7 @@ struct Keyword {
 #[derive(Clone, Debug)]
 pub struct KeywordMatcher {
     keywords: Vec<Keyword>,
+    query_chars: i32,
 }
 
 impl KeywordMatcher {
@@ -44,7 +48,8 @@ impl KeywordMatcher {
             })
             .collect();
         keywords.sort_by(|a, b| b.chars.len().cmp(&a.chars.len()));
-        KeywordMatcher { keywords }
+        let query_chars = query.trim_matches([' ', '\t']).chars().count() as i32;
+        KeywordMatcher { keywords, query_chars }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -59,8 +64,7 @@ impl KeywordMatcher {
     /// Upper bound of [`Self::score`] for any name of `name_chars` chars.
     #[inline]
     pub fn upper_bound(&self, name_chars: usize) -> i32 {
-        let sum: i32 = self.keywords.iter().map(|k| 1000 * k.chars.len() as i32).sum();
-        (sum - name_chars as i32 * 10).max(1)
+        1000 * self.query_chars - name_chars as i32 * 10 - PER_KEYWORD * self.keywords.len() as i32
     }
 
     #[inline]
@@ -77,16 +81,16 @@ impl KeywordMatcher {
     }
 
     fn run<T: Text + ?Sized>(&self, t: &T, mut positions: Option<&mut Vec<usize>>) -> Option<i32> {
-        let mut score = -(t.len() as i32) * 10;
+        let mut score = 1000 * self.query_chars - (t.len() as i32) * 10;
         for kw in &self.keywords {
             let (start, len) = find(kw, t)?;
             let entry = if is_word_start(t, start) { 0 } else { MID_WORD };
-            score += 1000 * kw.chars.len() as i32 - 2 * start as i32 - entry;
+            score -= PER_KEYWORD + 2 * t.byte_pos(start) as i32 + entry;
             if let Some(p) = positions.as_deref_mut() {
                 p.extend(start..start + len);
             }
         }
-        Some(score.max(1))
+        Some(score)
     }
 }
 
@@ -161,6 +165,41 @@ mod tests {
     fn score(q: &str, name: &str) -> Option<i32> {
         let m = KeywordMatcher::new(q);
         with_text(name, |t| m.score(t), |t| m.score(t))
+    }
+
+    /// `(query, name, score)` measured on the reference engine.
+    const REFERENCE: &[(&str, &str, i32)] = &[
+        ("a", "album", 850),
+        ("rep", "Report.js", 2810),
+        ("v1", "音乐会 v1.6", 1800),
+        ("v1", "源码 v1.3.md", 1786),
+        ("log", "银行.log", 2826),
+        (".md", "资料.md", 2538),
+        (".md", "log.md", 2534),
+        ("报告", "报告.ts", 1850),
+        ("bj", "笔记", 1880),
+        ("nianduo", "年度", 6880),
+        ("annual report", "annualStudioReport.lnk", 12556),
+        ("annual report", "report.config.annual.cover.txt", 12472),
+        ("budget plan", "budgetPlanArchive", 10618),
+        ("quick switch", "switchQuick.md", 11648),
+        ("2025", "package2025.js", 3446),
+        ("cz", "导出中国", 1554),
+        ("cz", "学习导出资料", 1522),
+        ("xjwjj", "桌面新建文件夹 v3.15.pptx", 4408),
+        ("ndbg", "年度报告", 3860),
+    ];
+
+    #[test]
+    fn matches_reference_scores() {
+        let mut bad = Vec::new();
+        for &(q, name, want) in REFERENCE {
+            let got = score(q, name);
+            if got != Some(want) {
+                bad.push(format!("{q:?} {name:?}: want {want}, got {got:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
     }
 
     #[test]

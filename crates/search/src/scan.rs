@@ -185,7 +185,9 @@ impl Compiled<'_> {
             }
             let id = i as EntryId;
             let flags = t.flags(id);
-            if flags & (flag::DELETED | flag::ROOT) != 0 {
+            // Roots are searchable too; their name is their full path
+            // (reference behaviour).
+            if flags & flag::DELETED != 0 {
                 continue;
             }
             let is_dir = flags & flag::DIR != 0;

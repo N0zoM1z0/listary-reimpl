@@ -1,0 +1,38 @@
+# Differential query set (one query per line). Covers single letters,
+# prefixes, whole words, multi-keyword, acronyms, digits, Chinese text and
+# pinyin (initials, full syllables, mixed, incomplete).
+a
+re
+rep
+report
+annual report
+report 2024
+budget plan
+vsc
+visual
+code
+src
+readme
+qs
+quick switch
+v1
+2025
+log
+.md
+报告
+年度报告
+音乐
+bg
+ndbg
+nianduo
+niandu
+baogao
+yinyue
+zhongguo
+zg
+bj
+xingzheng
+changcheng
+cz
+wenjian
+xjwjj

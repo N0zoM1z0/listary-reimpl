@@ -22,12 +22,34 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--pinyin-table <cnmatch.bin>` (or LR_PINYIN_TABLE) switches to the
+    // reference application's reading table, read in place.
+    let table = match args.iter().position(|a| a == "--pinyin-table") {
+        Some(i) if i + 1 < args.len() => {
+            let p = args.remove(i + 1);
+            args.remove(i);
+            Some(p)
+        }
+        _ => std::env::var("LR_PINYIN_TABLE").ok(),
+    };
+    if let Some(p) = table {
+        match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| lr_matcher::pinyin::PinyinTable::from_listary_table(&b).map_err(|e| e.to_string())) {
+            Ok(t) => {
+                lr_matcher::pinyin::PinyinTable::install(t);
+            }
+            Err(e) => {
+                eprintln!("error: {p}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let result = match args.first().map(String::as_str) {
         Some("index") => cmd_index(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("batch") => cmd_batch(&args[1..]),
         _ => {
             eprintln!("{}", USAGE);
             return ExitCode::from(2);
@@ -42,11 +64,12 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage:
+const USAGE: &str = "usage: (global option: --pinyin-table <cnmatch.bin>)
   lr index <folder>... -o <snapshot> [--skip <name>]...
   lr info <snapshot>
   lr search <snapshot> <query> [--fuzzy] [-n N] [--ext e1;e2] [--in <folder>] [--files|--folders] [--low] [--json]
-  lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]";
+  lr bench <snapshot> <queries.txt> [--fuzzy] [-n N] [--rounds R] [--threads T]
+  lr batch <snapshot> <queries.txt> [--fuzzy] [-n N]    (JSON lines, oracle format)";
 
 type R = Result<(), String>;
 
@@ -231,6 +254,46 @@ fn cmd_bench(raw: &[String]) -> R {
         pct(0.99),
         samples[samples.len() - 1]
     );
+    Ok(())
+}
+
+/// Run raw name queries (no query-syntax parsing, like the oracle) and
+/// print one JSON line per query in the oracle's format.
+fn cmd_batch(raw: &[String]) -> R {
+    let a = Args::parse(raw)?;
+    let (path, qfile) = match &a.positional[..] {
+        [p, q, ..] => (p, q),
+        _ => return Err("usage: lr batch <snapshot> <queries.txt>".into()),
+    };
+    let (t, _) = load(path)?;
+    let n = a.num("-n", 20)?;
+    let kind = if a.has("--fuzzy") { MatcherKind::Fuzzy } else { MatcherKind::Keyword };
+    lr_matcher::warm_up();
+    let text = std::fs::read_to_string(qfile).map_err(|e| format!("{qfile}: {e}"))?;
+    for q in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let params = SearchParams { query: q.to_string(), kind, max_results: n, ..Default::default() };
+        let t0 = Instant::now();
+        let mut out = search(&t, &params, default_threads(), None);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let len = out.hits.len();
+        let details = page(&t, &mut out.hits, SortBy::Score, true, 0, len);
+        let mut line = String::from("{\"query\":");
+        json::escape(q, &mut line);
+        line.push_str(&format!(",\"total\":{},\"ms\":{ms:.3},\"results\":[", out.total));
+        for (i, d) in details.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            line.push_str("{\"path\":");
+            json::escape(&d.path, &mut line);
+            line.push_str(&format!(
+                ",\"is_folder\":{},\"match_score\":{},\"combined_score\":{},\"priority\":{}}}",
+                d.is_folder, d.match_score, d.combined_score, d.priority as u8
+            ));
+        }
+        line.push_str("]}");
+        println!("{line}");
+    }
     Ok(())
 }
 

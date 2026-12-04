@@ -17,6 +17,9 @@ pub trait Text {
     fn folded(&self, i: usize) -> char;
     /// True when no char can carry a pinyin reading.
     fn plain_only(&self) -> bool;
+    /// UTF-8 byte offset of char `i` (the reference engine measures match
+    /// positions in bytes of the UTF-8 name).
+    fn byte_pos(&self, i: usize) -> usize;
     /// The raw bytes when the text is pure ASCII (enables byte-level fast paths).
     #[inline]
     fn ascii_bytes(&self) -> Option<&[u8]> {
@@ -45,6 +48,10 @@ impl Text for AsciiText<'_> {
         true
     }
     #[inline]
+    fn byte_pos(&self, i: usize) -> usize {
+        i
+    }
+    #[inline]
     fn ascii_bytes(&self) -> Option<&[u8]> {
         Some(self.0)
     }
@@ -57,6 +64,7 @@ pub const INLINE_CHARS: usize = 256;
 pub struct WideText<'a> {
     orig: &'a [char],
     folded: &'a [char],
+    bytes: &'a [u32],
     has_han: bool,
 }
 
@@ -77,6 +85,10 @@ impl Text for WideText<'_> {
     fn plain_only(&self) -> bool {
         !self.has_han
     }
+    #[inline]
+    fn byte_pos(&self, i: usize) -> usize {
+        self.bytes[i] as usize
+    }
 }
 
 /// Run `f` over the best [`Text`] view of `name`.
@@ -93,21 +105,24 @@ pub fn with_text<R>(
     if count <= INLINE_CHARS {
         let mut o = ['\0'; INLINE_CHARS];
         let mut f = ['\0'; INLINE_CHARS];
-        let has_han = decode(name, &mut o, &mut f);
-        wide(&WideText { orig: &o[..count], folded: &f[..count], has_han })
+        let mut b = [0u32; INLINE_CHARS];
+        let has_han = decode(name, &mut o, &mut f, &mut b);
+        wide(&WideText { orig: &o[..count], folded: &f[..count], bytes: &b[..count], has_han })
     } else {
         let mut o = vec!['\0'; count];
         let mut f = vec!['\0'; count];
-        let has_han = decode(name, &mut o, &mut f);
-        wide(&WideText { orig: &o, folded: &f, has_han })
+        let mut b = vec![0u32; count];
+        let has_han = decode(name, &mut o, &mut f, &mut b);
+        wide(&WideText { orig: &o, folded: &f, bytes: &b, has_han })
     }
 }
 
-fn decode(name: &str, o: &mut [char], f: &mut [char]) -> bool {
+fn decode(name: &str, o: &mut [char], f: &mut [char], b: &mut [u32]) -> bool {
     let mut has_han = false;
-    for (i, c) in name.chars().enumerate() {
+    for (i, (bi, c)) in name.char_indices().enumerate() {
         o[i] = c;
         f[i] = fold(c);
+        b[i] = bi as u32;
         has_han |= crate::pinyin::PinyinTable::is_candidate(c);
     }
     has_han
