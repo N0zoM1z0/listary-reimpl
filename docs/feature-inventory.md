@@ -25,7 +25,7 @@ names the tool or test that checks the behaviour.
 | | Favorites, recent folders on empty query | done | `--screenshot` |
 | | Ranking with usage history (frecency + previous picks) | done | `history::tests` |
 | | Open, reveal (Ctrl+Enter), run as admin (Shift+Enter), copy path (Ctrl+Shift+C) | done | manual |
-| | Shell context menu (→ or right click) | done | manual |
+| | Action mode (→ / right click): built-in and user actions, Windows context menu read in the background | done | `items::tests::actions`, `--screenshot-launcher --actions` |
 | | Light / dark / follow-Windows theme (dark is Pro in the reference) | done | `--screenshot --dark` |
 | **File managers** | Quick Switch menu in file dialogs (Ctrl+G) | done | `--selftest-quickswitch` |
 | | Auto Quick Switch for new dialogs | done | same navigation path |
@@ -35,7 +35,7 @@ names the tool or test that checks the behaviour.
 | | File-app adapters: Files, OneCommander (UI Automation; folders feed Quick Switch), WPS file dialog (UIA), WinRAR / Explzh extract dialogs (Win32) | done (native, no plugin host) | `scripts/selftest-fileapps.sh` against stand-in windows; real apps not tested here |
 | **Settings** | Options window, `settings.json`, history file | done | `Store` tests |
 | | Read-only import of a Listary profile | done | `import::tests`, real profile import |
-| **Search window** | Standalone window: every match, Name / Folder / Date modified / Size columns, sort by any (size excepted), drag out, context menu | done | `--screenshot-search`, `filesearch::tests` |
+| **Search window** | Standalone window: every match, Name / Folder / Date modified / Size columns, sort by any (size excepted), drag out, actions + context menu (read ahead in the background) | done | `--screenshot-search`, `filesearch::tests` |
 | | Sidebar filters: type (search filters), date modified, low-priority files | done | `filesearch::tests` |
 | | Preview pane: shell thumbnail, type, size, created / modified | done | `--screenshot-search` |
 | | Ways in: global hotkey, launcher hotkey again, "Show all N results" item, tray | done | manual |

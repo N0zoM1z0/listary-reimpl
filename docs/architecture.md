@@ -52,6 +52,9 @@ search window ── query ──► search-window thread ───────�
    ▲ ◄── WM_SW_RESULTS ─────── (every match, sorted)
    ▲ ◄── WM_SW_META/PREVIEW ── metadata thread (STA: sizes, icons, thumbnails)
 file-app adapters ──► UIA thread (MTA, connection / transaction timeouts)
+action mode / search-window menu ──► shell-menu thread (STA + message loop)
+icons ──► two loader threads (per extension / per path)
+open, reveal, run, save history ──► launch thread
 ```
 
 Searches keep the previous keystroke's matches (`FileCache`) and refine
@@ -60,7 +63,10 @@ The search window lists every match through an owner-data list view: rows
 are rendered from the index only when they scroll into view, and the
 column sorts use packed keys (folder rank, eight folded name bytes at a
 time) instead of string comparisons. Calls into other processes (UI
-Automation, `WM_GETTEXT`) always run off the UI thread or with timeouts.
+Automation, `WM_GETTEXT`) always run off the UI thread or with timeouts;
+so do shell extensions (context menus), icon extraction and program
+starts. The launcher renders with software Direct2D (no Direct3D device).
+A search bar window follows file dialogs (`dialogbar.rs`).
 Modal UI (context menus, tray menu) runs without holding the app state
 borrow so re-entrant messages are safe.
 

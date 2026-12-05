@@ -22,18 +22,32 @@ to open the launcher (`--show` opens it right away).
 | Enter | open |
 | Ctrl+Enter | open the containing folder with the item selected |
 | Shift+Enter | run as administrator |
-| → (at the end of the query) / right click | shell context menu |
+| → (at the end of the query) / right click | actions for the item (see below) |
 | Tab | complete into the selected folder (`C:\path\` + keep typing) |
 | Ctrl+Shift+C | copy the selected path |
 | Ctrl+Backspace | delete the previous word |
 | Esc | clear the query, then hide |
+
+**Actions (→).** The launcher lists what can be done with the selected
+file or folder: open containing folder, copy / cut the file, copy its path
+or name, run as administrator, your own actions (`actions` in
+`settings.json`, e.g. `code "{action_path}"`), then the Windows context
+menu (read in the background, submenus as `Open with › Notepad`). Type to
+filter, Enter runs, ← / Esc goes back.
 
 Query syntax: `proj\ src\ main` (folder parts), `c:\ notes` (one drive),
 `doc: report` (search filters: `folder file doc pic video audio` and your
 own).
 
 In Explorer or a file dialog, just start typing to search; folder results
-open in that window. In a file dialog **Ctrl+G** shows open Explorer folders,
+open in that window.
+
+**File dialogs** (a browser's upload dialog, Open / Save As of any program):
+a search bar sits under the dialog. Its search field finds files anywhere:
+a folder result moves the dialog there, a file result is put into the
+dialog and confirmed — the browser uploads it. ★ favorites and common
+folders, 🕒 recent folders and the files last picked in this program, 📂
+folders open in Explorer. (Options → "Search bar under file dialogs".) In a file dialog **Ctrl+G** shows open Explorer folders,
 favorites and recent folders; new file dialogs jump to the current Explorer
 folder automatically (Options → "Jump new file dialogs…").
 
@@ -53,7 +67,7 @@ all N results".
 | Ctrl+Enter | show in folder |
 | Shift+Enter | run as administrator |
 | Ctrl+C | copy the path |
-| right click / Apps key | shell context menu |
+| right click / Apps key | our actions, then the Windows context menu |
 | drag a row | drop the file into Explorer, an editor, a mail… |
 | click a column header | sort by it; again reverses; a third time returns to relevance |
 | F3 | preview pane on / off (drag its edge to resize) |
@@ -124,5 +138,7 @@ listary-reimpl.exe --screenshot-launcher out.png --query "text" [--dark] [--inde
 listary-reimpl.exe --screenshot-search out.png --query "text" [--sort name|path|date] [--filter pic] [--days 7] [--dark] [--index snapshot]
 listary-reimpl.exe --selftest-quickswitch <folder>               # Quick Switch check
 scripts/selftest-fileapps.sh                      # file-app adapters against stand-in windows
+listary-reimpl.exe --selftest-dialog              # file dialog integration end to end (upload flow)
+LR_TRACE=1 listary-reimpl.exe …                   # print UI step timings
 scripts/oracle-diff.sh [--listary-table]          # parity against the reference engine
 ```

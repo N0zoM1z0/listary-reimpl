@@ -51,6 +51,21 @@ Live system volume (Windows 11, `lr index --ntfs C:` through `lr-service`,
 2 172 ms; 29.0 MiB in memory; snapshot written in 74 ms. The reference
 keeps ~500 MB of index on disk for the same machine.
 
+Launcher UI on that machine (`--screenshot-launcher`, the real window,
+1.75× DPI, C: index; `LR_TRACE=1` prints the steps):
+
+| Step | Time |
+| --- | ---: |
+| hotkey → window positioned | 15–25 ms |
+| hotkey → results applied | 45–100 ms |
+| frame (software Direct2D) | 2–10 ms |
+| enter action mode (→) | 3–5 ms |
+| Windows context menu, cold / warm (background thread) | 5–6 s / ~0.8 s |
+| every icon of a result page (background threads) | 0.3–0.7 s |
+
+Software rendering instead of a Direct3D device: 56 MB instead of 83 MB
+peak private memory with the 597 k-entry index (same frame times).
+
 ## Targets
 
 | Metric | Target |
