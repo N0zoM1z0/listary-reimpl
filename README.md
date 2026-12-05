@@ -12,6 +12,13 @@ specifications.
 > Not affiliated with or endorsed by Bopsoft. "Listary" names the reference
 > application this project is compatible with.
 
+## Download
+
+Windows x64 builds are on the
+[Releases](https://github.com/N0zoM1z0/listary-reimpl/releases) page: unzip
+and run `listary-reimpl.exe` (see [usage](docs/usage.md)). Tags `v*` are
+built and published by GitHub Actions.
+
 ## Why
 
 The reference application is a .NET Framework 4.8 WPF front end over a Rust

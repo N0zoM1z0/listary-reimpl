@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 zip
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+      - name: Build Windows binaries
+        run: cargo build --profile dist --target x86_64-pc-windows-gnu -p lr-app -p lr-cli -p lr-service --bins
+      - name: Package
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          name="listary-reimpl-${tag}-windows-x64"
+          mkdir -p "dist/${name}"
+          cp target/x86_64-pc-windows-gnu/dist/{listary-reimpl,lr,lr-service}.exe "dist/${name}/"
+          cp README.md LICENSE "dist/${name}/"
+          cp docs/usage.md "dist/${name}/USAGE.md"
+          (cd dist && zip -r -9 "${name}.zip" "${name}" && sha256sum "${name}.zip" > "${name}.zip.sha256")
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          notes="docs/releases/${tag}.md"
+          [ -f "$notes" ] || notes=/dev/null
+          gh release create "$tag" dist/*.zip dist/*.sha256 --title "listary-reimpl ${tag}" --notes-file "$notes"

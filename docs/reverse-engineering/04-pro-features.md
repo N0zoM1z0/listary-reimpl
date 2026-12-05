@@ -27,6 +27,11 @@ activation or device-limit logic of any kind.
 | Custom search filters (create/edit) | File Search options, `FeatureType = custom_search_filter` |
 | Custom actions | `ProFeatureCustomActions` |
 | Dark theme | Appearance options, `FeatureType = theme_dark` |
+| Follow-Windows theme | Appearance options, `FeatureType = theme_system` |
+| Custom index options (extra folders and index settings) | File Search options, `FeatureType = custom_index_option` |
 | Commercial use | License terms (text only) |
+
+The search window's status bar also carries a Pro button
+(`file_search_window_status_bar`): an upgrade link, not a feature.
 
 In listary-reimpl all of the above are available by default.

@@ -40,5 +40,11 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
+# Release binaries: no debug info, symbols stripped.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+
 [profile.bench]
 inherits = "release"
