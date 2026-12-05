@@ -1,17 +1,19 @@
 //! Quick Switch: file dialogs follow the folders you are working in.
 //!
-//! * **Auto switch** — when a common file dialog comes to the foreground for
-//!   the first time, jump it to the folder of the most recently active
-//!   Explorer window.
-//! * **Ctrl+G** in a file dialog — menu of open Explorer folders, favorites
-//!   and recent folders; picking one navigates the dialog.
+//! * **Auto switch** — when a file dialog (or a dialog-like file app such as
+//!   WinRAR's extract dialog) comes to the foreground for the first time,
+//!   jump it to the folder of the most recently active Explorer / file-app
+//!   window.
+//! * **Ctrl+G** in a file dialog — menu of open folders (Explorer, Files,
+//!   OneCommander), favorites and recent folders; picking one navigates the
+//!   dialog.
 //!
 //! Detection is out of process (`SetWinEventHook`, no DLL injection);
-//! navigation goes through the dialog's own file-name box
-//! (`shellwin::dialog_navigate`).
+//! navigation goes through `shellwin::navigate` (the dialog's own file-name
+//! box, or the file app's adapter).
 
 use crate::app::{Shared, WM_APP_DIALOG};
-use crate::shellwin::{self, WindowKind};
+use crate::shellwin;
 use crate::util::{WStr, post};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -47,8 +49,12 @@ impl QuickSwitch {
                 out.push((label, path));
             }
         };
-        for f in shellwin::explorer_folders() {
-            push(f.path.clone(), f.path, &mut out);
+        for f in shellwin::open_folders() {
+            let label = match f.app {
+                Some(app) => format!("{}   ({})", f.path, app.name()),
+                None => f.path.clone(),
+            };
+            push(label, f.path, &mut out);
         }
         let settings = shared.settings.read().unwrap();
         if !settings.favorites.is_empty() {
@@ -73,20 +79,22 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND
     if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
         return;
     }
-    if shellwin::classify(hwnd) == WindowKind::FileDialog {
+    if shellwin::classify(hwnd).is_dialog() {
         post(HWND(TARGET.load(Ordering::SeqCst) as *mut _), WM_APP_DIALOG, 0, hwnd.0 as isize);
     }
 }
 
 pub fn install(target: HWND) -> HWINEVENTHOOK {
     TARGET.store(target.0 as isize, Ordering::SeqCst);
+    // Dialogs recognised later (UIA check) report through the same message.
+    crate::fileapps::set_notify(target, WM_APP_DIALOG);
     // SAFETY: out-of-context hook delivered on this (message-pumping) thread.
     unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) }
 }
 
 pub fn auto_switch(dlg: HWND) {
-    if let Some(f) = shellwin::explorer_folders().into_iter().next() {
-        shellwin::dialog_navigate(dlg, &f.path);
+    if let Some(f) = shellwin::open_folders().into_iter().find(|f| f.hwnd != dlg) {
+        shellwin::navigate(dlg, &f.path);
     }
 }
 
@@ -112,7 +120,7 @@ pub fn show_menu(owner: HWND, dlg: HWND, entries: &[(String, String)]) {
         if cmd.0 > 0 {
             if let Some((_, path)) = entries.get(cmd.0 as usize - 1) {
                 let _ = SetForegroundWindow(dlg);
-                shellwin::dialog_navigate(dlg, path);
+                shellwin::navigate(dlg, path);
             }
         }
     }

@@ -7,7 +7,7 @@ use crate::icons::Icons;
 use crate::indexer::IndexService;
 use crate::items::{self, Item, Kind};
 use crate::render::{self, DARK, Fonts, Frame, LIGHT, Layout, Palette};
-use crate::shellwin::{self, WindowKind};
+use crate::shellwin;
 use crate::util::{WStr, from_wide, log, post, wide};
 use crate::{actions, options, quickswitch, tray};
 use lr_settings::model::Theme;
@@ -423,7 +423,7 @@ impl App {
         self.context = over;
         let fg = if over.0.is_null() { shellwin::foreground() } else { over };
         self.context_folder = shellwin::current_folder(fg);
-        if self.context.0.is_null() && matches!(shellwin::classify(fg), WindowKind::Explorer | WindowKind::FileDialog | WindowKind::External(_)) {
+        if self.context.0.is_null() && shellwin::classify(fg).is_navigable() {
             self.context = fg;
         }
         self.apply_theme();
@@ -540,8 +540,7 @@ fn execute(hwnd: HWND, item: &Item, how: Exec, context: HWND) {
     if !context.0.is_null() && is_folder && shellwin::navigate(context, &item.target) {
         return;
     }
-    if !context.0.is_null() && item.kind == Kind::File && shellwin::classify(context) == WindowKind::FileDialog {
-        shellwin::dialog_choose_file(context, &item.target);
+    if !context.0.is_null() && item.kind == Kind::File && shellwin::classify(context).is_dialog() && shellwin::choose_file(context, &item.target) {
         return;
     }
     actions::open(hwnd, &item.target, &item.args, admin);
@@ -903,6 +902,7 @@ impl App {
     pub fn apply_settings(&mut self) {
         let s = self.shared.settings.read().unwrap().clone();
         shellwin::set_integrations(s.integrations.clone());
+        crate::fileapps::configure(&s.file_apps);
         hotkey::reconfigure(&hotkey_config(&s));
         register_hotkeys(self.hwnd, &s);
         self.apply_theme();
@@ -946,6 +946,12 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--screenshot") {
         return crate::screenshot::run(&args, i);
     }
+    if let Some(i) = args.iter().position(|a| a == "--selftest-fileapps") {
+        let dir = args.get(i + 1).cloned().unwrap_or_else(|| ".".into());
+        let only = args.get(i + 2).filter(|a| !a.starts_with("--")).cloned();
+        let ok = crate::selftest_fileapps::run(&dir, only.as_deref());
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if let Some(i) = args.iter().position(|a| a == "--selftest-quickswitch") {
         let target = args.get(i + 1).cloned().unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
         let ok = crate::selftest::run(&target)?;
@@ -976,6 +982,7 @@ pub fn run() -> windows::core::Result<()> {
     }
     lr_matcher::warm_up();
     shellwin::set_integrations(settings.integrations.clone());
+    crate::fileapps::configure(&settings.file_apps);
     let index = IndexService::start(store.clone(), settings.clone());
     let shared = Arc::new(Shared::new(index, settings.clone(), history, store));
 

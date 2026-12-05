@@ -131,7 +131,7 @@ fn handle(vk: u32, time: u32, down: bool) -> bool {
     let win = key_down(VK_LWIN) || key_down(VK_RWIN);
     if qs != 0 && vk == qs && ctrl && !alt && !win {
         let fg = shellwin::foreground();
-        if shellwin::classify(fg) == WindowKind::FileDialog {
+        if shellwin::classify(fg).is_dialog() {
             crate::util::post(target(), WM_APP_QUICK_SWITCH, 0, fg.0 as isize);
             return true;
         }

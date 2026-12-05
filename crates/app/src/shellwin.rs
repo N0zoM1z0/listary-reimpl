@@ -1,7 +1,9 @@
 //! Shell window introspection and navigation, out of process:
 //! classify the foreground window, list folders open in Explorer (COM
-//! `IShellWindows`), and navigate Explorer windows and common file dialogs.
+//! `IShellWindows`) and in adapted file apps, and navigate Explorer windows,
+//! common file dialogs, third-party file managers and adapted apps.
 
+use crate::fileapps::{self, FileApp};
 use crate::util::{WStr, from_wide};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -17,7 +19,21 @@ pub enum WindowKind {
     Desktop,
     /// A third-party file manager from `Settings::integrations` (index).
     External(usize),
+    /// A file app handled by a built-in adapter (`fileapps`).
+    App(FileApp),
     Other,
+}
+
+impl WindowKind {
+    /// File dialogs and dialog-like file apps: Quick Switch targets.
+    pub fn is_dialog(self) -> bool {
+        matches!(self, WindowKind::FileDialog) || matches!(self, WindowKind::App(a) if a.is_dialog())
+    }
+
+    /// Windows that folder results open in (instead of a new Explorer window).
+    pub fn is_navigable(self) -> bool {
+        matches!(self, WindowKind::Explorer | WindowKind::FileDialog | WindowKind::External(_) | WindowKind::App(_))
+    }
 }
 
 static INTEGRATIONS: std::sync::RwLock<Vec<lr_settings::model::FileManagerIntegration>> = std::sync::RwLock::new(Vec::new());
@@ -66,17 +82,17 @@ pub fn classify(hwnd: HWND) -> WindowKind {
     if hwnd.0.is_null() {
         return WindowKind::Other;
     }
-    match class_name(hwnd).as_str() {
-        "CabinetWClass" | "ExploreWClass" => WindowKind::Explorer,
-        "Progman" | "WorkerW" => WindowKind::Desktop,
-        "#32770" if is_file_dialog(hwnd) => WindowKind::FileDialog,
-        other => INTEGRATIONS
-            .read()
-            .unwrap()
-            .iter()
-            .position(|i| i.window_class.eq_ignore_ascii_case(other))
-            .map_or(WindowKind::Other, WindowKind::External),
+    let class = class_name(hwnd);
+    match class.as_str() {
+        "CabinetWClass" | "ExploreWClass" => return WindowKind::Explorer,
+        "Progman" | "WorkerW" => return WindowKind::Desktop,
+        "#32770" if is_file_dialog(hwnd) => return WindowKind::FileDialog,
+        _ => {}
     }
+    if let Some(i) = INTEGRATIONS.read().unwrap().iter().position(|i| i.window_class.eq_ignore_ascii_case(&class)) {
+        return WindowKind::External(i);
+    }
+    fileapps::detect(hwnd).map_or(WindowKind::Other, WindowKind::App)
 }
 
 /// Common file dialog: a `#32770` with a shell view and a file-name box.
@@ -169,11 +185,13 @@ pub fn foreground_is_fullscreen() -> bool {
     }
 }
 
-/// An open Explorer window and its folder.
+/// A window showing a folder: Explorer, or an adapted file app.
 #[derive(Clone, Debug)]
-pub struct ExplorerFolder {
+pub struct OpenFolder {
     pub hwnd: HWND,
     pub path: String,
+    /// `None` for Explorer.
+    pub app: Option<FileApp>,
 }
 
 fn shell_windows() -> Option<IShellWindows> {
@@ -203,24 +221,26 @@ pub fn file_url_to_path(url: &str) -> Option<String> {
     Some(if url.starts_with("file:///") { s } else { format!(r"\\{s}") })
 }
 
-/// File-system folders open in Explorer, most recently active first.
-pub fn explorer_folders() -> Vec<ExplorerFolder> {
-    let Some(sw) = shell_windows() else { return Vec::new() };
+/// File-system folders open in Explorer and in adapted file apps (Files,
+/// OneCommander), most recently active first.
+pub fn open_folders() -> Vec<OpenFolder> {
     let mut found = Vec::new();
-    // SAFETY: COM calls on valid interfaces.
-    unsafe {
-        let count = sw.Count().unwrap_or(0);
-        for i in 0..count {
-            let Ok(disp) = sw.Item(&VARIANT::from(i)) else { continue };
-            let Ok(wb) = disp.cast::<IWebBrowser2>() else { continue };
-            let hwnd = HWND(wb.HWND().map(|h| h.0 as *mut _).unwrap_or(std::ptr::null_mut()));
-            let url: BSTR = wb.LocationURL().unwrap_or_default();
-            if let Some(path) = file_url_to_path(&url.to_string()) {
-                found.push(ExplorerFolder { hwnd, path });
+    if let Some(sw) = shell_windows() {
+        // SAFETY: COM calls on valid interfaces.
+        unsafe {
+            let count = sw.Count().unwrap_or(0);
+            for i in 0..count {
+                let Ok(disp) = sw.Item(&VARIANT::from(i)) else { continue };
+                let Ok(wb) = disp.cast::<IWebBrowser2>() else { continue };
+                let hwnd = HWND(wb.HWND().map(|h| h.0 as *mut _).unwrap_or(std::ptr::null_mut()));
+                let url: BSTR = wb.LocationURL().unwrap_or_default();
+                if let Some(path) = file_url_to_path(&url.to_string()) {
+                    found.push(OpenFolder { hwnd, path, app: None });
+                }
             }
         }
     }
-    // Order by z-order (top-most first).
+    // Order by z-order (top-most first); pick up file-app windows on the way.
     let mut ordered = Vec::new();
     // SAFETY: walking top-level windows.
     unsafe {
@@ -228,6 +248,12 @@ pub fn explorer_folders() -> Vec<ExplorerFolder> {
         while !w.0.is_null() {
             if let Some(pos) = found.iter().position(|f| f.hwnd == w) {
                 ordered.push(found.remove(pos));
+            } else if IsWindowVisible(w).as_bool() {
+                if let Some(app) = fileapps::detect(w).filter(|a| a.provides_folders()) {
+                    if let Some(path) = fileapps::current_folder(w, app) {
+                        ordered.push(OpenFolder { hwnd: w, path, app: Some(app) });
+                    }
+                }
             }
             w = GetWindow(w, GW_HWNDNEXT).unwrap_or_default();
         }
@@ -238,7 +264,7 @@ pub fn explorer_folders() -> Vec<ExplorerFolder> {
 
 /// Folder shown by an Explorer window.
 pub fn explorer_folder_of(hwnd: HWND) -> Option<String> {
-    explorer_folders().into_iter().find(|f| f.hwnd == hwnd).map(|f| f.path)
+    open_folders().into_iter().find(|f| f.hwnd == hwnd).map(|f| f.path)
 }
 
 /// Navigate an Explorer window to `path`.
@@ -314,12 +340,22 @@ pub fn navigate(hwnd: HWND, path: &str) -> bool {
             let exe = process_image(hwnd).unwrap_or_default();
             run_command_line(&lr_settings::model::expand_navigate(&integ.navigate, path, &exe))
         }
+        WindowKind::App(app) => fileapps::navigate(hwnd, app, path),
+        _ => false,
+    }
+}
+
+/// Pick a file in a dialog (common file dialog or a dialog-like file app).
+pub fn choose_file(hwnd: HWND, path: &str) -> bool {
+    match classify(hwnd) {
+        WindowKind::FileDialog => dialog_choose_file(hwnd, path),
+        WindowKind::App(app) => fileapps::choose_file(hwnd, app, path),
         _ => false,
     }
 }
 
 /// Full executable path of the process owning `hwnd`.
-fn process_image(hwnd: HWND) -> Option<String> {
+pub fn process_image(hwnd: HWND) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     // SAFETY: plain queries; the process handle is closed below.
@@ -356,6 +392,7 @@ fn run_command_line(cmd: &str) -> bool {
 pub fn current_folder(hwnd: HWND) -> Option<String> {
     match classify(hwnd) {
         WindowKind::Explorer => explorer_folder_of(hwnd),
+        WindowKind::App(app) => fileapps::current_folder(hwnd, app),
         WindowKind::Desktop => dirs_desktop(),
         _ => None,
     }
