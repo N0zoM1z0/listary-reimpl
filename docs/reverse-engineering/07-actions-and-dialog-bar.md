@@ -70,3 +70,35 @@ folders open in Explorer / adapted file apps (the Ctrl+G list) instead of
 Commands. Verified with `--selftest-dialog`: an `IFileOpenDialog` in a
 second process (what browsers show for `<input type=file>`) returns the
 file picked through the bar.
+
+Timing: a file dialog — browsers' upload dialogs in particular — takes the
+foreground while it is still being built; its shell view and file-name
+box appear a moment later. A single classification at
+`EVENT_SYSTEM_FOREGROUND` therefore misses it. listary-reimpl re-checks a
+foreground `#32770` every 100 ms for up to 3 s (`quickswitch::recheck`),
+which also makes auto Quick Switch work for those dialogs.
+
+## File managers: floating search bar and double-click menu
+
+For `SearchBarType.Floating` windows (Explorer, Files, OneCommander) the
+reference shows `FileManagerSearchWindow`, a one-line search bar placed
+with its bottom-right corner at the bottom-right of the window
+(`PlacementBounds.BottomRight − size`), activated, results popping up from
+it. Typing a character in the item view (`EnableInstantTypeSearch`) opens
+it with that character; Tab / Space do not start it.
+
+A double-click on empty space of the item view (`EnableMouseDoubleClick`,
+default on) — and a middle click (`EnableMouseMiddleClick`) — open the
+**popup menu** (`MenuType.Popup`): Favorites (inline), History ▸,
+currently opened folders, Open PowerShell, Commands ▸, Options. It is a
+menu, not a search box.
+
+listary-reimpl: the same corner placement for the one-line bar
+(`Layout::compact`, query line at the bottom, results above, no footer;
+also used over the dialog bar's search field), and the double-click menu
+with "Search…" added at its top. The double-click is seen by a low-level
+mouse hook that only reports presses on a shell item view; whether the
+first click hit empty space is asked through UI Automation at once
+(`ElementFromPoint` → the list itself, `UIItemsView`, rather than an item)
+so a double-click on a folder, which navigates, is never mistaken for one
+on empty space. Middle clicks are left to Explorer (new tab).

@@ -39,8 +39,11 @@ Query syntax: `proj\ src\ main` (folder parts), `c:\ notes` (one drive),
 `doc: report` (search filters: `folder file doc pic video audio` and your
 own).
 
-In Explorer or a file dialog, just start typing to search; folder results
-open in that window.
+In Explorer or a file dialog, just start typing to search: a one-line
+search bar opens in the window's bottom-right corner, results open above
+it; folder results open in that window. **Double-click empty space** in a
+folder for the Listary menu: Search…, favorites, History, open folders,
+Open PowerShell here, Copy folder path.
 
 **File dialogs** (a browser's upload dialog, Open / Save As of any program):
 a search bar sits under the dialog. Its search field finds files anywhere:
@@ -139,6 +142,7 @@ listary-reimpl.exe --screenshot-search out.png --query "text" [--sort name|path|
 listary-reimpl.exe --selftest-quickswitch <folder>               # Quick Switch check
 scripts/selftest-fileapps.sh                      # file-app adapters against stand-in windows
 listary-reimpl.exe --selftest-dialog              # file dialog integration end to end (upload flow)
+listary-reimpl.exe --selftest-browser             # the same in a real Firefox (separate profile; presses Space once in its window)
 LR_TRACE=1 listary-reimpl.exe …                   # print UI step timings
 scripts/oracle-diff.sh [--listary-table]          # parity against the reference engine
 ```

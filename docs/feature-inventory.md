@@ -29,7 +29,8 @@ names the tool or test that checks the behaviour.
 | | Light / dark / follow-Windows theme (dark is Pro in the reference) | done | `--screenshot --dark` |
 | **File managers** | Quick Switch menu in file dialogs (Ctrl+G) | done | `--selftest-quickswitch` |
 | | Auto Quick Switch for new dialogs | done | same navigation path |
-| | Type-to-search in Explorer / file dialogs | done | manual |
+| | Type-to-search in Explorer / file dialogs: one-line bar in the window's corner, results above | done | `--screenshot-launcher --compact` |
+| | Double-click empty space in a folder: Listary menu (search, favorites, history, open folders, PowerShell, copy path) | done | `--selftest-dialog` (empty space vs item hit test) |
 | | Open folder results in the window the launcher was summoned over | done | manual |
 | | Third-party file managers (Total Commander, Directory Opus, configurable) | done (command-line templates) | `model::tests::integration_templates` |
 | | File-app adapters: Files, OneCommander (UI Automation; folders feed Quick Switch), WPS file dialog (UIA), WinRAR / Explzh extract dialogs (Win32) | done (native, no plugin host) | `scripts/selftest-fileapps.sh` against stand-in windows; real apps not tested here |
