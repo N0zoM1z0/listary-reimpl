@@ -32,10 +32,12 @@ names the tool or test that checks the behaviour.
 | | Type-to-search in Explorer / file dialogs | done | manual |
 | | Open folder results in the window the launcher was summoned over | done | manual |
 | | Third-party file managers (Total Commander, Directory Opus, configurable) | done (command-line templates) | `model::tests::integration_templates` |
-| | UI Automation adapters (Files, OneCommander, WPS, WinRAR, Explzh) | not done | — |
+| | File-app adapters: Files, OneCommander (UI Automation; folders feed Quick Switch), WPS file dialog (UIA), WinRAR / Explzh extract dialogs (Win32) | done (native, no plugin host) | `scripts/selftest-fileapps.sh` against stand-in windows; real apps not tested here |
 | **Settings** | Options window, `settings.json`, history file | done | `Store` tests |
 | | Read-only import of a Listary profile | done | `import::tests`, real profile import |
-| | Standalone file-search window with columns | not done | — |
-| | Preview pane | not done | — |
+| **Search window** | Standalone window: every match, Name / Folder / Date modified / Size columns, sort by any (size excepted), drag out, context menu | done | `--screenshot-search`, `filesearch::tests` |
+| | Sidebar filters: type (search filters), date modified, low-priority files | done | `filesearch::tests` |
+| | Preview pane: shell thumbnail, type, size, created / modified | done | `--screenshot-search` |
+| | Ways in: global hotkey, launcher hotkey again, "Show all N results" item, tray | done | manual |
 | **Not implemented on purpose** | License / activation / device limit | — | — |
 | | RudderStack analytics, Sentry crash reports, auto-updater | — | — |

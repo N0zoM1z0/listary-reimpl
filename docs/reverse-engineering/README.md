@@ -42,3 +42,4 @@ handler deadlocks the host when the CLR loader calls it).
 3. [03-telemetry.md](03-telemetry.md) — analytics and crash reporting (not reimplemented)
 4. [04-pro-features.md](04-pro-features.md) — what the Pro license gates
 5. [05-query-and-settings.md](05-query-and-settings.md) — query grammar, settings files
+6. [06-file-apps-and-search-window.md](06-file-apps-and-search-window.md) — file-app plugin interface and the five shipped adapters; the standalone search window

@@ -57,18 +57,19 @@ Full-volume run (`lr index --ntfs C:`) needs `lr-service install` or an elevated
 
 **Gate:** `listary-reimpl --selftest-quickswitch <folder>` opens a Save dialog and navigates it — ✔
 
-## P5 — Settings, migration, extensibility ✔ (UIA adapters open)
+## P5 — Settings, migration, extensibility ✔
 
 - [x] `lr-settings`: model with defaults, JSON storage, usage history.
 - [x] Read-only import of a Listary profile (diff format, history).
 - [x] Options window + "Open settings file".
 - [x] Extensibility: file-manager integrations as data (window class + command template).
-- [ ] UI Automation adapters for managers without a command line (Files, OneCommander, WPS, WinRAR, Explzh).
+- [x] Built-in adapters for apps without a command line: Files and OneCommander (UI Automation, their folders feed Quick Switch), WPS file dialog (UIA), WinRAR / Explzh extract dialogs (Win32 controls).
+- [x] Standalone search window: every match in a virtual list, sortable columns, type / date sidebar, preview pane.
 
-**Gate:** synthetic profile import test ✔; real profile import (1 378 history entries) ✔.
+**Gate:** synthetic profile import test ✔; real profile import (1 378 history entries) ✔; `scripts/selftest-fileapps.sh` (all five adapters against stand-in windows) ✔; `--screenshot-search` over 1.05 M entries ✔.
 
 ## Next
 
 - Run the live NTFS gate with `lr-service` installed; measure full-volume build time and memory.
-- UI Automation adapters; standalone file-search window with columns and preview.
+- Check the file-app adapters against the real Files, OneCommander, WPS, WinRAR and Explzh (only stand-ins so far).
 - Embed the engine's exact pinyin readings policy for full fuzzy parity.

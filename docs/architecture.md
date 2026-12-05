@@ -5,7 +5,7 @@
 ```text
  ┌──────────────────────────── lr.exe / listary-reimpl.exe (user, unelevated) ───┐
  │  ui (Win32 + Direct2D/DirectWrite)   tray · hotkeys · search bar · menus      │
- │  app: launcher sources (files, apps, commands, web) · quick switch · settings │
+ │  app: launcher · search window · quick switch · file-app adapters · settings  │
  │  search ── index (columnar FileTable) ◄── ntfs (MFT + USN) / folder scanner   │
  └───────────────▲────────────────────────────────────────────────────────────────┘
                  │ named pipe: "give me read handles for volume X:"
@@ -46,11 +46,21 @@ wnd_proc ── EN_CHANGE ─request──► coalesce → items::run ──► 
    ▲                              (apps, commands, web,       ▲
    └──── WM_APP_RESULTS ◄──────── favorites, files)            │ USN tail / folder watch
 LL keyboard hook (double Ctrl, Ctrl+G, type-to-search)        │ writes, bumps generation
-WinEvent hook (file dialogs → auto Quick Switch)
+WinEvent hook (file dialogs → auto Quick Switch)              │
+                                                              │
+search window ── query ──► search-window thread ──────────────┘
+   ▲ ◄── WM_SW_RESULTS ─────── (every match, sorted)
+   ▲ ◄── WM_SW_META/PREVIEW ── metadata thread (STA: sizes, icons, thumbnails)
+file-app adapters ──► UIA thread (MTA, connection / transaction timeouts)
 ```
 
 Searches keep the previous keystroke's matches (`FileCache`) and refine
 them while the query only grows and the index generation is unchanged.
+The search window lists every match through an owner-data list view: rows
+are rendered from the index only when they scroll into view, and the
+column sorts use packed keys (folder rank, eight folded name bytes at a
+time) instead of string comparisons. Calls into other processes (UI
+Automation, `WM_GETTEXT`) always run off the UI thread or with timeouts.
 Modal UI (context menus, tray menu) runs without holding the app state
 borrow so re-entrant messages are safe.
 
@@ -71,5 +81,7 @@ with a few large reads; masks are rebuilt when the pinyin table changed.
 | `Listary.exe` (WPF) | `lr-app` (Win32/Direct2D) |
 | `Listary.Service.exe` (WCF, SYSTEM) | `lr-service` (named pipe, read-only volume handles) |
 | `ListaryHook*.dll` + hosts (injection) | out-of-process: low-level keyboard hook + WinEvent hook + COM (`IShellWindows`), no injection |
+| `FileAppPlugins/*` (.NET, FlaUI) | `fileapps.rs` + `uia.rs`: native adapters, UIA on its own thread |
+| `FileSearchWindow` (WPF) | `searchwin.rs` + `filesearch.rs` |
 | `cnmatch.bin` | built-in table from pinyin-data + curated heteronyms (optional: read installed `cnmatch.bin`) |
 | RudderStack / Sentry / AutoUpdater | not implemented |

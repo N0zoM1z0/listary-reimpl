@@ -37,6 +37,47 @@ open in that window. In a file dialog **Ctrl+G** shows open Explorer folders,
 favorites and recent folders; new file dialogs jump to the current Explorer
 folder automatically (Options → "Jump new file dialogs…").
 
+## Search window
+
+All matches in one resizable window, with filters and a preview. Open it
+from the tray ("Search window"), with its own hotkey (Options → "Search
+window hotkey", e.g. `Ctrl+Alt+F`), by pressing the launcher hotkey again
+while the launcher shows a query, or with the launcher's last result "Show
+all N results".
+
+| Key / action | Effect |
+| --- | --- |
+| type | search (same syntax as the launcher) |
+| ↓ / PgDn in the query box | into the list; typing in the list continues the query |
+| Enter / double click | open |
+| Ctrl+Enter | show in folder |
+| Shift+Enter | run as administrator |
+| Ctrl+C | copy the path |
+| right click / Apps key | shell context menu |
+| drag a row | drop the file into Explorer, an editor, a mail… |
+| click a column header | sort by it; again reverses; a third time returns to relevance |
+| F3 | preview pane on / off (drag its edge to resize) |
+| F5 | search again |
+| Ctrl+F / Ctrl+L | back to the query box |
+| Esc | in the query box: clear it, then close; in the list: close |
+
+The sidebar narrows by type (your search filters), date modified and
+low-priority files; a type or date alone lists everything that matches it.
+Sizes, per-file icons and thumbnails are read in the background for the
+rows on screen. Window size, columns and the preview width are remembered.
+
+## File apps without a command line
+
+Besides Explorer, the common file dialog and command-line file managers,
+listary-reimpl drives these directly (each can be switched off under
+`file_apps` in `settings.json`, or in Options):
+
+| App | What works |
+| --- | --- |
+| Files, OneCommander | their folders appear in Ctrl+G menus and auto switch; launcher folder results open in them |
+| WPS Office file dialog | Ctrl+G, auto switch, file results fill the dialog |
+| WinRAR extract dialog, Explzh dialogs | Ctrl+G and auto switch set the extraction folder |
+
 ## Fast NTFS indexing (optional, one-time, elevated)
 
 Without help the app indexes drives by walking folders (slow, low priority).
@@ -79,6 +120,8 @@ lr search index.lrix "query" [--fuzzy]            # one query
 lr bench index.lrix tools/bench/queries.txt [--typing]
 lr import-listary [--save]                        # profile import from the CLI
 listary-reimpl.exe --screenshot out.png --query "text" [--dark]   # offscreen render
+listary-reimpl.exe --screenshot-search out.png --query "text" [--sort name|path|date] [--filter pic] [--days 7] [--dark] [--index snapshot]
 listary-reimpl.exe --selftest-quickswitch <folder>               # Quick Switch check
+scripts/selftest-fileapps.sh                      # file-app adapters against stand-in windows
 scripts/oracle-diff.sh [--listary-table]          # parity against the reference engine
 ```

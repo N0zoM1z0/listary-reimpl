@@ -33,6 +33,19 @@ matches). Index footprint for the same 1.05 M entries: **43 MiB** in memory,
 Synthetic 8 001-entry corpus (Windows): 0.3 MiB in memory, indexed in 5.5 s
 over a cold `/mnt/c` cache.
 
+Search window (`--screenshot-search` on Windows over the same 1.05 M-entry
+snapshot, query → every match listed and sorted):
+
+| Query | Results | Relevance | Name | Folder | Date |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `a` | 596 883 | 100 ms | 334 ms | 390 ms | 185 ms |
+| `py` | 113 932 | 21 ms | | | |
+| `lib` | 20 480 | 9 ms | | | 12 ms |
+| `report` | 970 | 10 ms | | | |
+
+Process with the window open on that index and 597 k results: 79 MB peak
+working set, 51 MB private.
+
 ## Targets
 
 | Metric | Target |

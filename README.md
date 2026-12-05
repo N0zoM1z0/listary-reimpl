@@ -35,6 +35,12 @@ refines the previous matches in **1.6 ms** (p50) over the whole index.
 Scores match the reference engine exactly in keyword mode and on 33/35 fuzzy
 queries (`scripts/oracle-diff.sh`).
 
+What is there: the launcher (double Ctrl), a standalone search window with
+filters and preview, Quick Switch for file dialogs, Explorer, command-line
+file managers and built-in adapters for Files, OneCommander, WPS, WinRAR and
+Explzh, NTFS indexing from the MFT with live USN updates, and read-only
+import of an existing Listary profile.
+
 ## Workspace
 
 ```text
@@ -76,7 +82,7 @@ lr bench index.lrix tools/bench/queries.txt    # latency percentiles
 - [Architecture](docs/architecture.md) — process model, crates, data layout
 - [Binary inventory](docs/binary-inventory.md) — pinned reference build
 - [Performance baseline](docs/performance-baseline.md)
-- [Reverse-engineering notes](docs/reverse-engineering/README.md) — engine API, scoring model, telemetry, Pro gating, query grammar and settings
+- [Reverse-engineering notes](docs/reverse-engineering/README.md) — engine API, scoring model, telemetry, Pro gating, query grammar and settings, file-app plugins and the search window
 
 ## Build
 
