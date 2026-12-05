@@ -77,6 +77,10 @@ unsafe extern "system" fn proc_ll(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
         let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+        // A Listary menu that could not take the foreground still gets its keys.
+        if down && crate::popupmenu::is_open() && crate::popupmenu::key_from_hook(k.vkCode) {
+            return LRESULT(1);
+        }
         if !injected && handle(k.vkCode, k.time, down) {
             return LRESULT(1); // swallow
         }

@@ -13,7 +13,7 @@
 //! box, or the file app's adapter).
 
 use crate::app::{Shared, WM_APP_DIALOG};
-use crate::shellwin;
+use crate::shellwin::{self, WindowKind};
 use crate::util::post;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -53,7 +53,20 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND
         return;
     }
     PENDING.store(0, Ordering::SeqCst);
-    if shellwin::classify(hwnd).is_dialog() {
+    // Another window came to the front (Alt+Tab, a click in a taskbar…):
+    // an open Listary menu goes away, as menus do.
+    if crate::popupmenu::is_open() {
+        crate::popupmenu::cancel();
+    }
+    let kind = shellwin::classify(hwnd);
+    if kind == WindowKind::Explorer || kind == WindowKind::FileDialog {
+        // Ready for a double-click in it, and for the menus' folder list.
+        crate::uia::preconnect(hwnd);
+    }
+    if kind == WindowKind::Explorer {
+        shellwin::refresh_open_folders();
+    }
+    if kind.is_dialog() {
         found_dialog(hwnd);
         return;
     }
@@ -104,12 +117,22 @@ pub fn recheck() {
     }
 }
 
+/// An Explorer window changed its title: it shows another folder now.
+unsafe extern "system" fn on_name(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _id_child: i32, _thread: u32, _time: u32) {
+    if id_object == OBJID_WINDOW.0 && !hwnd.0.is_null() && shellwin::class_name(hwnd) == "CabinetWClass" {
+        shellwin::refresh_open_folders();
+    }
+}
+
 pub fn install(target: HWND) -> HWINEVENTHOOK {
     TARGET.store(target.0 as isize, Ordering::SeqCst);
     // Dialogs recognised later (UIA check) report through the same message.
     crate::fileapps::set_notify(target, WM_APP_DIALOG);
-    // SAFETY: out-of-context hook delivered on this (message-pumping) thread.
-    unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) }
+    // SAFETY: out-of-context hooks delivered on this (message-pumping) thread.
+    unsafe {
+        SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_name), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+    }
 }
 
 pub fn auto_switch(dlg: HWND) {

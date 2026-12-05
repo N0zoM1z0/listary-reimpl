@@ -43,6 +43,7 @@ const HOTKEY_LAUNCHER: i32 = 1;
 const HOTKEY_FILE_SEARCH: i32 = 2;
 const TIMER_STATUS: usize = 1;
 const TIMER_WARM_SHELL: usize = 2;
+const TIMER_WARM_IDLE: usize = 4;
 const EDIT_ID: usize = 100;
 const CLASS: PCWSTR = w!("ListaryReimplLauncher");
 
@@ -495,8 +496,33 @@ impl App {
         }
     }
 
+    /// A few seconds after start, in the background: UI Automation (the
+    /// double-click hit test), the menus' folder icons and folder list.
+    fn warm_idle(&mut self) {
+        // SAFETY: one-shot timer on our own window.
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_WARM_IDLE);
+        }
+        let qs = self.shared.settings.read().unwrap().quick_switch.clone();
+        if !qs.enabled {
+            return;
+        }
+        if qs.double_click_menu || qs.dialog_bar {
+            crate::uia::warm();
+        }
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        let mut folders: Vec<String> = ["Desktop", "Downloads", "Documents", "Pictures"].iter().map(|n| format!(r"{home}\{n}")).collect();
+        folders.extend(self.shared.settings.read().unwrap().favorites.iter().map(|f| f.path.clone()));
+        crate::popupmenu::warm_icons(folders);
+        shellwin::refresh_open_folders();
+    }
+
     fn warm_up(&mut self) {
         let t0 = std::time::Instant::now();
+        // SAFETY: timer on our own window.
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_WARM_IDLE, 3000, None);
+        }
         let _ = self.render();
         let sample = [Item::path_item(Kind::Folder, "x", r"C:\Windows"), Item::path_item(Kind::File, "x.txt", r"C:\x.txt")];
         self.icons.prefetch(&sample);
@@ -1055,6 +1081,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_TIMER => {
             if wparam.0 == quickswitch::TIMER_RECHECK {
                 quickswitch::recheck();
+            } else if wparam.0 == TIMER_WARM_IDLE {
+                with_app(|a| a.warm_idle());
             } else if wparam.0 == TIMER_WARM_SHELL {
                 with_app(|a| a.warm_shell());
             } else {
@@ -1717,6 +1745,14 @@ pub(crate) fn test_type(query: &str) {
 /// The results on screen, once the last query's are in.
 pub(crate) fn test_results() -> Option<Vec<Item>> {
     with_app(|a| (a.shown == a.generation).then(|| a.items.clone())).flatten()
+}
+
+/// The warm-ups a running app has done by the time the user acts.
+pub(crate) fn test_warm() {
+    with_app(|a| {
+        a.warm_up();
+        a.warm_idle();
+    });
 }
 
 /// Select row `index` and press Enter.

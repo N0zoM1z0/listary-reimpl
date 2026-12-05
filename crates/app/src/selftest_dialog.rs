@@ -153,6 +153,9 @@ pub fn run() -> bool {
         println!("FAIL cannot start the app parts: {e}");
         return false;
     }
+    // As in the running app: warmed up shortly after start.
+    crate::app::test_warm();
+    pump_for(Duration::from_secs(3));
 
     let exe = std::env::current_exe().unwrap_or_default();
     let mut child = match std::process::Command::new(&exe).arg("--dialog-fixture").arg(&dir_s).stdout(std::process::Stdio::piped()).spawn() {
@@ -199,11 +202,53 @@ pub fn run() -> bool {
             // Hit tests go by screen position: the dialog must be on top.
             crate::app::force_foreground(dlg);
             pump_for(Duration::from_millis(300));
+            // (A user's folder window has been in front for a while before a
+            // double-click: give the background connection a moment.)
+            pump_for(Duration::from_millis(1000));
             let r = rect(view);
             // Below the two entries of the test folder: empty space.
             let (bx, by) = ((r.left + r.right) / 2, r.bottom - (r.bottom - r.top) / 3);
             // SAFETY: plain query.
             rep.note(&format!("dialog in the foreground: {}", unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == dlg));
+
+            // Double-click empty space → the Listary menu, first thing (cold
+            // UI Automation, as on the first double-click after start; drawn
+            // once); then close it from outside, as a click elsewhere does.
+            static SHOWN: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+            static T0: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            *T0.lock().unwrap() = Some(Instant::now());
+            unsafe extern "system" fn watch(_h: HWND, _m: u32, id: usize, _t: u32) {
+                let wins = crate::popupmenu::open_windows();
+                // SAFETY: plain query.
+                if wins.first().is_some_and(|w| unsafe { IsWindowVisible(*w).as_bool() }) && crate::popupmenu::painted() {
+                    let ms = T0.lock().unwrap().map(|t| t.elapsed().as_secs_f64() * 1e3);
+                    *SHOWN.lock().unwrap() = ms;
+                    // A press outside every menu window (what the mouse hook reports).
+                    crate::popupmenu::mouse_down_at(windows::Win32::Foundation::POINT { x: -30000, y: -30000 });
+                    // SAFETY: stop this timer.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+            // SAFETY: thread timer serviced by the menu loop.
+            unsafe {
+                SetTimer(None, 0, 10, Some(watch));
+            }
+            let _ = crate::mouse::install(crate::app::main_window());
+            let packed = ((by as u16 as usize) << 16) | (bx as u16 as usize);
+            // SAFETY: plain query (the message time base, like the hook's).
+            let now = unsafe { GetMessageTime() } as u32;
+            crate::mouse::on_click(windows::Win32::Foundation::WPARAM(packed), windows::Win32::Foundation::LPARAM(now as isize));
+            crate::mouse::on_click(windows::Win32::Foundation::WPARAM(packed), windows::Win32::Foundation::LPARAM(now as isize + 80));
+            let t_close = wait(Duration::from_secs(8), || {
+                let shown = *SHOWN.lock().unwrap();
+                (shown.is_some() && !crate::popupmenu::is_open()).then_some(())
+            });
+            let shown = *SHOWN.lock().unwrap();
+            rep.check(shown.is_some(), &format!("double-click on empty space opened the menu ({shown:.0?} ms)"));
+            rep.check(t_close.is_some(), "a click outside closed it");
+
             // SAFETY: plain query.
             let under = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x: bx, y: by }) };
             let blank = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::is_blank_at(a, bx, by));
@@ -212,6 +257,8 @@ pub fn run() -> bool {
             let key = dlg.0 as isize;
             let item = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::first_item_center(a, key).and_then(|(x, y)| crate::uia::is_blank_at(a, x, y).map(|b| (x, y, b))));
             rep.check(item.is_some_and(|(_, _, b)| !b), &format!("an item of the file list does not ({item:?})"));
+
+
         } else {
             rep.check(false, "file list (DirectUIHWND) found in the dialog");
         }

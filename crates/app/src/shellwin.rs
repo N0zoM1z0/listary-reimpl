@@ -262,6 +262,62 @@ pub fn open_folders() -> Vec<OpenFolder> {
     ordered
 }
 
+/// The last [`open_folders`] result: (window, path, app), newest first.
+type FolderSnapshot = Vec<(isize, String, Option<FileApp>)>;
+static FOLDERS: std::sync::Mutex<Option<FolderSnapshot>> = std::sync::Mutex::new(None);
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REFRESH_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<()>>> = std::sync::OnceLock::new();
+
+/// Re-read the open folders on a background thread (asking Explorer over
+/// COM can take long when it is busy); coalesced.
+pub fn refresh_open_folders() {
+    if REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let tx = REFRESH_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("open-folders".into())
+            .spawn(move || {
+                // SAFETY: per-thread COM initialisation for IShellWindows.
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                }
+                while rx.recv().is_ok() {
+                    while rx.try_recv().is_ok() {}
+                    let snapshot: FolderSnapshot = open_folders().into_iter().map(|f| (f.hwnd.0 as isize, f.path, f.app)).collect();
+                    *FOLDERS.lock().unwrap() = Some(snapshot);
+                    REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .expect("spawn open-folders thread");
+        std::sync::Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap().send(());
+}
+
+/// [`open_folders`] without waiting for Explorer: the last background
+/// snapshot (refreshed again now for next time). Menus use this; the
+/// first call ever reads synchronously.
+pub fn open_folders_cached() -> Vec<OpenFolder> {
+    let snapshot = FOLDERS.lock().unwrap().clone();
+    match snapshot {
+        Some(v) => {
+            refresh_open_folders();
+            v.into_iter()
+                // SAFETY: plain query.
+                .filter(|(h, _, _)| unsafe { IsWindow(HWND(*h as *mut _)).as_bool() })
+                .map(|(h, path, app)| OpenFolder { hwnd: HWND(h as *mut _), path, app })
+                .collect()
+        }
+        None => {
+            let v = open_folders();
+            *FOLDERS.lock().unwrap() = Some(v.iter().map(|f| (f.hwnd.0 as isize, f.path.clone(), f.app)).collect());
+            v
+        }
+    }
+}
+
 /// Folder shown by an Explorer window (one COM lookup, no window walk).
 pub fn explorer_folder_of(hwnd: HWND) -> Option<String> {
     let sw = shell_windows()?;

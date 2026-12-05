@@ -154,6 +154,14 @@ fn subfolders(path: &str) -> Vec<Entry> {
     out
 }
 
+/// Logs a level's paint time on drop (LR_TRACE).
+struct Trace(std::time::Instant, usize);
+impl Drop for Trace {
+    fn drop(&mut self) {
+        crate::util::trace(&format!("menu: paint level {}", self.1), self.0);
+    }
+}
+
 // ---------------------------------------------------------------- state
 
 struct Level {
@@ -183,12 +191,14 @@ struct Menu {
     header: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     arrow: IDWriteTextFormat,
-    /// Shell icon bitmaps per path, per render target (level index).
+    /// Shell icon bitmaps per (level, icon key) — each level has its own target.
     icons: HashMap<(usize, String), Option<ID2D1Bitmap>>,
     wic: Option<IWICImagingFactory>,
     image_list: Option<IImageList>,
     /// Hover timer: (level, index) waiting to open its submenu.
     pending_open: Option<(usize, usize)>,
+    /// The root has been drawn once (self-checks).
+    painted: bool,
 }
 
 thread_local! {
@@ -224,6 +234,66 @@ fn text_width(dw: &IDWriteFactory, f: &IDWriteTextFormat, t: &str) -> f32 {
             })
             .unwrap_or(0.0)
     }
+}
+
+/// Icon pixels shared by every menu (WIC bitmaps are free-threaded).
+struct Pixels(IWICBitmap);
+unsafe impl Send for Pixels {}
+static ICON_CACHE: std::sync::Mutex<Option<HashMap<String, Option<Pixels>>>> = std::sync::Mutex::new(None);
+
+fn icon_key(path: &str, file_type: bool) -> String {
+    if file_type { format!("*.{}", path.to_lowercase()) } else { path.to_lowercase() }
+}
+
+/// A folder's (or a file type's) shell icon as a WIC bitmap. Special
+/// folders (drives, the user's own folders) have their own icons; plain
+/// folders share one.
+fn load_pixels(wic: &IWICImagingFactory, list: &IImageList, path: &str, file_type: bool) -> Option<IWICBitmap> {
+    let mut sfi = SHFILEINFOW::default();
+    let special = !file_type && (path.len() <= 3 || std::env::var("USERPROFILE").is_ok_and(|h| path.starts_with(&h) && path[h.len()..].matches('\\').count() <= 1));
+    let (q, attrs, flags) = if file_type {
+        (WStr::new(&format!("x.{path}")), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
+    } else if special {
+        (WStr::new(path), FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_SYSICONINDEX)
+    } else {
+        (WStr::new("folder"), FILE_ATTRIBUTE_DIRECTORY, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
+    };
+    // SAFETY: plain shell queries; the icon handle is destroyed after the copy.
+    unsafe {
+        if SHGetFileInfoW(q.pcwstr(), attrs, Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, flags) == 0 {
+            return None;
+        }
+        let hicon = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0).ok()?;
+        let r = (|| -> windows::core::Result<IWICBitmap> {
+            let src = wic.CreateBitmapFromHICON(hicon)?;
+            let conv = wic.CreateFormatConverter()?;
+            conv.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
+            wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)
+        })();
+        let _ = DestroyIcon(hicon);
+        r.ok()
+    }
+}
+
+/// Read the icons of `folders` (and the plain folder icon) on a background
+/// thread, so the first menu opens without touching the disk.
+pub fn warm_icons(folders: Vec<String>) {
+    let _ = std::thread::Builder::new().name("menu-icons".into()).spawn(move || {
+        // SAFETY: per-thread COM initialisation for the shell / WIC calls.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        // SAFETY: plain object creation.
+        let (Ok(wic), Ok(list)) = (unsafe { CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }, unsafe { SHGetImageList::<IImageList>(SHIL_LARGE as i32) }) else { return };
+        for path in folders.iter().map(String::as_str).chain(["C:\\Windows"]) {
+            let key = icon_key(path, false);
+            if ICON_CACHE.lock().unwrap().as_ref().is_some_and(|c| c.contains_key(&key)) {
+                continue;
+            }
+            let p = load_pixels(&wic, &list, path, false).map(Pixels);
+            ICON_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p);
+        }
+    });
 }
 
 /// Widest muted hint (dip).
@@ -285,44 +355,33 @@ impl Menu {
     }
 
     fn icon(&mut self, level: usize, rt: &ID2D1RenderTarget, path: &str, file_type: bool) -> Option<ID2D1Bitmap> {
-        let key = (level, if file_type { format!("*.{path}") } else { path.to_string() });
-        if let Some(b) = self.icons.get(&key) {
+        let key = icon_key(path, file_type);
+        if let Some(b) = self.icons.get(&(level, key.clone())) {
             return b.clone();
         }
-        let b = (|| -> Option<ID2D1Bitmap> {
-            let (wic, list) = (self.wic.as_ref()?, self.image_list.as_ref()?);
-            let p = WStr::new(path);
-            let mut sfi = SHFILEINFOW::default();
-            // A drive or a known folder has its own icon; plain folders share one.
-            let special = !file_type && (path.len() <= 3 || std::env::var("USERPROFILE").is_ok_and(|h| path.starts_with(&h) && path[h.len()..].matches('\\').count() <= 1));
-            let (q, attrs, flags) = if file_type {
-                (WStr::new(&format!("x.{path}")), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
-            } else if special {
-                (p, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_SYSICONINDEX)
-            } else {
-                (WStr::new("folder"), FILE_ATTRIBUTE_DIRECTORY, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
-            };
-            // SAFETY: plain shell queries; the icon handle is destroyed after the copy.
-            unsafe {
-                if SHGetFileInfoW(q.pcwstr(), attrs, Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, flags) == 0 {
-                    return None;
-                }
-                let hicon = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0).ok()?;
-                let r = (|| -> windows::core::Result<ID2D1Bitmap> {
-                    let src = wic.CreateBitmapFromHICON(hicon)?;
-                    let conv = wic.CreateFormatConverter()?;
-                    conv.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)?;
-                    rt.CreateBitmapFromWicBitmap(&conv, None)
-                })();
-                let _ = DestroyIcon(hicon);
-                r.ok()
+        // Pixels from the process-wide cache (warmed in the background), or
+        // read now and kept for the next menu.
+        let cached = ICON_CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&key).map(|p| p.as_ref().map(|p| p.0.clone())));
+        let pixels = match cached {
+            Some(p) => p,
+            None => {
+                let p = match (self.wic.as_ref(), self.image_list.as_ref()) {
+                    (Some(wic), Some(list)) => load_pixels(wic, list, path, file_type),
+                    _ => None,
+                };
+                ICON_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), p.clone().map(Pixels));
+                p
             }
-        })();
-        self.icons.insert(key, b.clone());
+        };
+        // SAFETY: plain resource creation on this level's render target.
+        let b = pixels.and_then(|p| unsafe { rt.CreateBitmapFromWicBitmap(&p, None).ok() });
+        self.icons.insert((level, key), b.clone());
         b
     }
 
     fn paint(&mut self, li: usize) {
+        let t = std::time::Instant::now();
+        let _trace = Trace(t, li);
         let Some(lv) = self.levels.get(li) else { return };
         let (hwnd, has_target, lw, lh) = (lv.hwnd, lv.target.is_some(), lv.width, lv.height);
         if !has_target {
@@ -418,6 +477,9 @@ impl Menu {
             }
             let _ = base.EndDraw(None, None);
         }
+        if li == 0 {
+            self.painted = true;
+        }
     }
 
     /// Index of the entry under client y of level `li`.
@@ -476,7 +538,9 @@ impl Menu {
     }
 
     fn create_level(&self, entries: Vec<Entry>, at: POINT, flip_x: Option<i32>, parent_index: Option<usize>) -> Option<Level> {
+        let t = std::time::Instant::now();
         let (tops, height, width) = self.measure(&entries);
+        crate::util::trace("menu: measured", t);
         // SAFETY: monitor query and creation of our own popup window.
         unsafe {
             let mon = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
@@ -494,7 +558,7 @@ impl Menu {
             }
             x = x.max(wa.left);
             let y = at.y.min(wa.bottom - h).max(wa.top);
-            let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if parent_index.is_some() { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
+            let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
             if invisible() {
                 ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
             }
@@ -502,9 +566,13 @@ impl Menu {
             if invisible() {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             }
+            crate::util::trace("menu: window created", t);
             let pref = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
-            let _ = ShowWindow(hwnd, if parent_index.is_some() || invisible() { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            // Shown without activation (cheap); `track` makes the root the
+            // foreground window right after.
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            crate::util::trace("menu: window visible", t);
             Some(Level { hwnd, entries, tops, height: h as f32, width, selected: None, parent_index, target: None, scroll: 0.0 })
         }
     }
@@ -549,6 +617,16 @@ impl Menu {
     fn finish(&mut self, picked: Option<Picked>) {
         self.picked = picked;
         self.done = true;
+        // Gone at once, whatever message we are in. The close may come from
+        // a *sent* message (WM_ACTIVATE, WM_CANCELMODE, a hook), which does
+        // not end GetMessageW: post one to wake the menu loop.
+        // SAFETY: hiding our own popups; posting to this thread.
+        unsafe {
+            for lv in &self.levels {
+                let _ = ShowWindow(lv.hwnd, SW_HIDE);
+            }
+            let _ = PostThreadMessageW(windows::Win32::System::Threading::GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// Move the selection of level `li` by `dir` (wrapping), skipping titles.
@@ -749,6 +827,7 @@ pub fn track(entries: Vec<Entry>, at: POINT, palette: Palette) -> Option<Picked>
     if MENU.with(|m| m.borrow().is_some()) {
         return None; // one menu at a time
     }
+    let t = std::time::Instant::now();
     register();
     let factory = crate::render::factory().ok()?;
     // SAFETY: plain factory creation; COM is initialised on this thread.
@@ -786,19 +865,25 @@ pub fn track(entries: Vec<Entry>, at: POINT, palette: Palette) -> Option<Picked>
         wic,
         image_list,
         pending_open: None,
+        painted: false,
     };
+    crate::util::trace("menu: factories", t);
     let root = menu.create_level(entries, at, None, None)?;
+    crate::util::trace("menu: window shown", t);
     let root_hwnd = root.hwnd;
     let mut menu = menu;
     menu.levels.push(root);
     MENU.with(|m| *m.borrow_mut() = Some(menu));
-    if !invisible() {
-        crate::app::force_foreground(root_hwnd);
-        // SAFETY: keyboard focus on our root popup.
-        unsafe {
-            let _ = SetFocus(root_hwnd);
-        }
+    // Like the system's menus it never takes the foreground (that costs a
+    // couple of hundred ms from a background process): keys come through
+    // the keyboard hook, outside clicks through the mouse hook, and a
+    // foreground change closes it.
+    // Draw now rather than whenever WM_PAINT comes round.
+    // SAFETY: our own window.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(root_hwnd);
     }
+    crate::util::trace("menu: drawn", t);
     let mut msg = MSG::default();
     loop {
         if with_menu(|m| m.done).unwrap_or(true) {
@@ -839,6 +924,73 @@ pub fn test_open(label: &str) {
         if let Some(i) = m.levels.first().and_then(|l| l.entries.iter().position(|e| e.label == label)) {
             m.select(0, Some(i));
             m.open_child(0, i);
+        }
+    });
+}
+
+/// A menu is open on this thread.
+pub fn is_open() -> bool {
+    MENU.with(|m| m.try_borrow().map(|g| g.as_ref().is_some_and(|m| !m.done)).unwrap_or(true))
+}
+
+/// Low-level mouse hook, while a menu is open: a press outside every menu
+/// window closes it (also when the menu never got the foreground, so no
+/// deactivation would tell).
+pub fn mouse_down_at(pt: POINT) {
+    with_menu(|m| {
+        if m.done {
+            return;
+        }
+        let inside = m.levels.iter().any(|l| {
+            let mut r = RECT::default();
+            // SAFETY: plain query.
+            unsafe { GetWindowRect(l.hwnd, &mut r).is_ok() && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom }
+        });
+        if !inside {
+            m.finish(None);
+        }
+    });
+}
+
+/// Low-level keyboard hook: keys for a menu that is not the foreground
+/// window (it could not take it). Returns true when the key was used.
+pub fn key_from_hook(vk: u32) -> bool {
+    with_menu(|m| {
+        if m.done {
+            return false;
+        }
+        let root = m.levels.first().map(|l| l.hwnd);
+        // SAFETY: plain query.
+        if root.is_some_and(|r| unsafe { GetForegroundWindow() } == r) {
+            return false; // it gets its keys itself
+        }
+        let v = VIRTUAL_KEY(vk as u16);
+        if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_SPACE].contains(&v) {
+            m.key(v);
+            return true;
+        }
+        // A letter or digit jumps (no Ctrl / Alt: those stay shortcuts).
+        // SAFETY: plain queries.
+        let modifier = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 || GetKeyState(VK_MENU.0 as i32) < 0 };
+        if !modifier && ((0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk)) {
+            m.letter((vk as u8 as char).to_ascii_lowercase());
+            return true;
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+/// The open menu's root has been drawn (self-checks).
+pub fn painted() -> bool {
+    with_menu(|m| m.painted).unwrap_or(false)
+}
+
+/// Close an open menu (the foreground moved elsewhere).
+pub fn cancel() {
+    with_menu(|m| {
+        if !m.done {
+            m.finish(None);
         }
     });
 }

@@ -134,14 +134,16 @@ pub fn focus(e: &IUIAutomationElement) -> bool {
     unsafe { e.SetFocus().is_ok() }
 }
 
-/// Whether the point is empty space of a list (not an item, header, group
-/// title or rename box): the element there is the list / pane itself.
+/// Whether the point (already known to be over a shell item view) is empty
+/// space rather than an item, a group title, a column header or a rename
+/// box: the element there is the list, a pane, or — when the view has not
+/// built its UI Automation tree yet — the window itself.
 pub fn is_blank_at(a: &IUIAutomation, x: i32, y: i32) -> Option<bool> {
     // SAFETY: plain UIA queries.
     unsafe {
         let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
         let t = e.CurrentControlType().ok()?;
-        Some(t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId)
+        Some(t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId || t == UIA_WindowControlTypeId)
     }
 }
 
@@ -164,4 +166,25 @@ pub fn control_type_at(a: &IUIAutomation, x: i32, y: i32) -> Option<(i32, String
         let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
         Some((e.CurrentControlType().ok()?.0, class_name(&e)))
     }
+}
+
+/// Load UI Automation ahead of its first use.
+pub fn warm() {
+    spawn(|a| {
+        // SAFETY: plain UIA query.
+        let _ = unsafe { a.GetRootElement() };
+    });
+}
+
+/// Connect to the item view of a folder window ahead of a click in it (the
+/// first query into a process is the slow one).
+pub fn preconnect(window: HWND) {
+    let Some(view) = crate::shellwin::find_descendant(window, "SHELLDLL_DefView").and_then(|v| crate::shellwin::find_descendant(v, "DirectUIHWND")) else { return };
+    let key = view.0 as isize;
+    spawn(move |a| {
+        if let Some(e) = element(a, key) {
+            // SAFETY: plain UIA property read (establishes the connection).
+            let _ = unsafe { e.CurrentControlType() };
+        }
+    });
 }

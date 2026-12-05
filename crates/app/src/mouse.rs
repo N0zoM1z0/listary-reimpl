@@ -52,7 +52,14 @@ pub fn is_item_view(hwnd: HWND) -> bool {
 }
 
 unsafe extern "system" fn proc_ll(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN && ENABLED.load(Ordering::Relaxed) {
+    let msg = wparam.0 as u32;
+    if code >= 0 && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && crate::popupmenu::is_open() {
+        // (This hook runs on the UI thread, inside the menu's loop.)
+        // SAFETY: lparam points to the MSLLHOOKSTRUCT of this event.
+        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        crate::popupmenu::mouse_down_at(m.pt);
+    }
+    if code >= 0 && msg == WM_LBUTTONDOWN && ENABLED.load(Ordering::Relaxed) {
         // SAFETY: lparam points to the MSLLHOOKSTRUCT of this event.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         // SAFETY: plain query.
@@ -118,8 +125,13 @@ pub fn on_click(wparam: WPARAM, lparam: LPARAM) {
     let window = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     LAST.with(|l| l.set(Some(Click { x, y, time, seq, blank: None, want_menu: false, window: window.0 as isize })));
     let target = TARGET.load(Ordering::SeqCst);
+    let t = std::time::Instant::now();
     crate::uia::spawn(move |a| {
         let blank = crate::uia::is_blank_at(a, x, y).unwrap_or(false);
+        crate::util::trace("double-click: UI Automation hit test", t);
+        if !blank {
+            crate::util::trace(&format!("double-click: not empty space: {:?}", crate::uia::control_type_at(a, x, y)), t);
+        }
         post(HWND(target as *mut _), WM_APP_HIT, seq as usize, blank as isize);
     });
 }
@@ -188,7 +200,7 @@ pub fn history_entries(shared: &crate::app::Shared, n: usize) -> Vec<Entry> {
 /// Folders open in Explorer and adapted file apps (except `skip`).
 pub fn open_folder_entries(skip: HWND) -> Vec<Entry> {
     let mut seen: Vec<String> = Vec::new();
-    shellwin::open_folders()
+    shellwin::open_folders_cached()
         .into_iter()
         .filter(|f| f.hwnd != skip)
         .filter(|f| {
@@ -230,9 +242,12 @@ pub fn menu_entries(shared: &crate::app::Shared, target: HWND, folder: Option<&s
 }
 
 fn show_menu(target: HWND, pt: POINT) {
+    let t = std::time::Instant::now();
     let Some(shared) = crate::app::with_app(|a| a.shared.clone()) else { return };
     let folder = shellwin::current_folder(target);
+    crate::util::trace("double-click menu: current folder", t);
     let entries = menu_entries(&shared, target, folder.as_deref());
+    crate::util::trace("double-click menu: entries", t);
     let palette = crate::app::palette_for(shared.settings.read().unwrap().appearance.theme);
     let picked = popupmenu::track(entries, pt, palette);
     let owner = crate::app::main_window();
