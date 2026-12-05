@@ -44,3 +44,4 @@ handler deadlocks the host when the CLR loader calls it).
 5. [05-query-and-settings.md](05-query-and-settings.md) — query grammar, settings files
 6. [06-file-apps-and-search-window.md](06-file-apps-and-search-window.md) — file-app plugin interface and the five shipped adapters; the standalone search window
 7. [07-actions-and-dialog-bar.md](07-actions-and-dialog-bar.md) — the launcher's action mode and the search bar under file dialogs
+8. [08-lessons-learned.md](08-lessons-learned.md) — retrospective: what worked, what cost time, a checklist for the next reimplementation
