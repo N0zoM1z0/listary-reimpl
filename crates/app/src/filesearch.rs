@@ -382,8 +382,9 @@ mod tests {
         let s = Settings::default();
         let h = History::default();
         let c = AtomicBool::new(false);
+        let text = std::env::var("LR_BENCH_QUERY").unwrap_or_else(|_| "a".into());
         for sort in [SortKey::Score, SortKey::Name, SortKey::Path, SortKey::Modified] {
-            let q = WindowQuery { text: "a".into(), sort, descending: false, ..Default::default() };
+            let q = WindowQuery { text: text.clone(), sort, descending: false, ..Default::default() };
             let t0 = std::time::Instant::now();
             let r = run(&t, &s, &h, &q, 0, 4, &c);
             println!("{sort:?}: {} results in {:.1} ms", r.ids.len(), t0.elapsed().as_secs_f64() * 1e3);

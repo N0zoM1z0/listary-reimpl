@@ -1961,8 +1961,16 @@ pub fn screenshot(args: &[String], at: usize) -> windows::core::Result<()> {
         let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
     }
     s.set_query(&arg("--query").unwrap_or_default());
-    s.request(false);
-    pump_for(std::time::Duration::from_millis(1500));
+    if s.generation.get() == 0 {
+        s.request(false); // empty query: no EN_CHANGE
+    }
+    // Results first (however long the start-up takes), then a moment for
+    // the background sizes / icons / thumbnail.
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while s.generation.get() != s.shown_generation.get() && Instant::now() < end {
+        pump_for(std::time::Duration::from_millis(50));
+    }
+    pump_for(std::time::Duration::from_millis(500));
     s.load_preview();
     pump_for(std::time::Duration::from_millis(1500));
     let r = crate::screenshot::capture_window(s.hwnd, &out);
