@@ -7,7 +7,7 @@
 //! │ ▸ All     │ ...virtual list view, every match...      │ thumb   │
 //! │ MODIFIED  │                                            │ details │
 //! │ OPTIONS   │                                            │         │
-//! │ 12 345 results · 8 ms · 1 050 963 items indexed               │
+//! │ 12,345 results · 8 ms · 1,050,963 items indexed                │
 //! └──────────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -23,7 +23,7 @@
 use crate::app::{Shared, colorref, palette_for};
 use crate::filesearch::{self, SortKey, WindowQuery, WindowResults, format_size};
 use crate::render::Palette;
-use crate::util::{WStr, from_wide, log, post, wide};
+use crate::util::{WStr, from_wide, log, post, pump_for, wide};
 use crate::actions;
 use lr_index::EntryId;
 use std::cell::{Cell, RefCell};
@@ -879,7 +879,7 @@ impl SearchWindow {
         // Fast searches refresh on their own (live_tick); slow ones wait for F5.
         let auto = self.backend.app.settings.read().unwrap().search_window.live_update && self.elapsed.get() < 150.0;
         let stale = if self.index_changed() && !auto { "   ·   index changed: F5 to refresh" } else { "" };
-        format!("{} results{sort}   ·   {:.0} ms   ·   {index}{stale}", group_digits(n), self.elapsed.get())
+        format!("{} results{sort}   ·   {:.0} ms   ·   {index}{stale}", crate::portable::group_digits(n), self.elapsed.get())
     }
 
     // ------------------------------------------------------------ rows
@@ -1177,7 +1177,7 @@ impl SearchWindow {
             if d.loaded {
                 field("Type", if d.is_dir && d.type_name.is_empty() { "File folder" } else { &d.type_name }, &mut y);
                 if let Some(s) = d.size {
-                    let exact = format!("{} ({} bytes)", format_size(s), group_digits(s as usize));
+                    let exact = format!("{} ({} bytes)", format_size(s), crate::portable::group_digits(s as usize));
                     field("Size", &exact, &mut y);
                 }
                 if let Some(t) = d.modified {
@@ -1547,19 +1547,6 @@ fn key_down(vk: VIRTUAL_KEY) -> bool {
 fn is_focus(hwnd: HWND) -> bool {
     // SAFETY: plain query.
     unsafe { GetFocus() == hwnd }
-}
-
-/// `1234567` → `1 234 567`.
-fn group_digits(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('\u{2009}');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Unix seconds → the user's short date + time format, local time.
@@ -1987,19 +1974,4 @@ pub fn screenshot(args: &[String], at: usize) -> windows::core::Result<()> {
     log(&format!("search window check: {} results, {:.1} ms -> {out}", s.ids.borrow().len(), s.elapsed.get()));
     println!("{} results, {:.1} ms", s.ids.borrow().len(), s.elapsed.get());
     r
-}
-
-fn pump_for(d: std::time::Duration) {
-    let end = Instant::now() + d;
-    let mut msg = MSG::default();
-    while Instant::now() < end {
-        // SAFETY: standard message pumping on this thread.
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }

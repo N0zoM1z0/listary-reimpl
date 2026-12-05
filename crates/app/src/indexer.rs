@@ -91,7 +91,7 @@ impl IndexService {
         }
         self.apply_rules(&settings);
         let n = self.files.read().unwrap().len();
-        self.set_status(format!("{n} items indexed ({:.1} s)", t0.elapsed().as_secs_f64()));
+        self.set_status(format!("{} items indexed ({:.1} s)", crate::portable::group_digits(n), t0.elapsed().as_secs_f64()));
         self.save_snapshot();
         for f in self.open_volumes.lock().unwrap().iter().cloned().enumerate() {
             let s = self.clone();
@@ -378,7 +378,7 @@ impl IndexService {
             s.apply_rules(&settings);
             s.save_snapshot();
             let n = s.files.read().unwrap().len();
-            s.set_status(format!("{n} items indexed"));
+            s.set_status(format!("{} items indexed", crate::portable::group_digits(n)));
         });
     }
 

@@ -61,16 +61,21 @@ pub fn run(args: &[String], at: usize) -> Result<()> {
             ..Default::default()
         };
         let rt = factory.CreateWicBitmapRenderTarget(&bitmap, &props)?;
-        let footer = format!("{} file matches   ·   {} items indexed   ·   query {ms:.1} ms", results.total_files, files.len());
+        let footer = format!(
+            "{} file matches   ·   {} items indexed   ·   query {ms:.1} ms",
+            crate::portable::group_digits(results.total_files),
+            crate::portable::group_digits(files.len())
+        );
         let frame = Frame {
             items: &results.items,
             selected: 0,
             scroll: 0,
             visible_rows: rows,
             hover: None,
-            footer: &footer,
+            footer: (&footer, "\u{2191}\u{2193} Select     Enter Open"),
             query: Some(query),
             palette: if dark { DARK } else { LIGHT },
+            border: false,
         };
         rt.BeginDraw();
         render::draw(&rt, &fonts, &lay, &frame, &mut icons)?;

@@ -7,7 +7,7 @@ use crate::items::{Item, Kind};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{Interface, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -52,10 +52,24 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 }
 
 /// Geometry in device pixels, derived from the DPI scale.
+///
+/// ```text
+///  ┌──────────────────────────────────────────────┐
+///  │  🔍  query                                    │  input_h
+///  ├──────────────────────────────────────────────┤  divider
+///  │ ╭──────────────────────────────────────────╮ │
+///  │ │ [icon] Title                    Open ↵   │ │  row_h, inset by pad
+///  │ │        subtitle                          │ │
+///  │ ╰──────────────────────────────────────────╯ │
+///  ├──────────────────────────────────────────────┤  divider
+///  │ status                              key hints│  footer_h
+///  └──────────────────────────────────────────────┘
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub scale: f32,
     pub width: f32,
+    /// Horizontal inset of rows from the window edge.
     pub pad: f32,
     pub input_h: f32,
     pub row_h: f32,
@@ -65,18 +79,31 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(scale: f32) -> Layout {
-        Layout { scale, width: 680.0 * scale, pad: 12.0 * scale, input_h: 44.0 * scale, row_h: 50.0 * scale, footer_h: 26.0 * scale, icon: 32.0 * scale }
+        Layout { scale, width: 680.0 * scale, pad: 8.0 * scale, input_h: 58.0 * scale, row_h: 52.0 * scale, footer_h: 34.0 * scale, icon: 32.0 * scale }
+    }
+    /// Gap between the divider and the first row (and after the last).
+    fn gap(&self) -> f32 {
+        6.0 * self.scale
     }
     pub fn list_top(&self) -> f32 {
-        self.pad * 2.0 + self.input_h
+        self.input_h + self.gap()
     }
     pub fn height(&self, rows: usize) -> f32 {
-        self.list_top() + rows as f32 * self.row_h + self.footer_h + self.pad * 0.5
+        let list = if rows > 0 { rows as f32 * self.row_h + self.gap() * 2.0 } else { 0.0 };
+        self.input_h + list + self.footer_h
     }
     /// Row index under a client-area y coordinate.
     pub fn row_at(&self, y: f32) -> Option<usize> {
         let top = self.list_top();
         (y >= top).then(|| ((y - top) / self.row_h) as usize)
+    }
+    /// Left edge of the query text (after the search glyph).
+    pub fn input_text_left(&self) -> f32 {
+        52.0 * self.scale
+    }
+    /// Height of the query font (the edit control's font, in pixels).
+    pub fn input_font_px(&self) -> f32 {
+        20.0 * self.scale
     }
 }
 
@@ -84,31 +111,42 @@ pub struct Fonts {
     pub dw: IDWriteFactory,
     title: IDWriteTextFormat,
     sub: IDWriteTextFormat,
+    label: IDWriteTextFormat,
     footer: IDWriteTextFormat,
+    footer_right: IDWriteTextFormat,
     input: IDWriteTextFormat,
+    glyph: IDWriteTextFormat,
 }
 
 impl Fonts {
     pub fn new(scale: f32) -> Result<Fonts> {
         // SAFETY: plain factory creation.
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let make = |size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
+        let make = |family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
             // SAFETY: valid font family/locale strings.
             unsafe {
-                let f = dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * scale, w!(""))?;
+                let f = dw.CreateTextFormat(family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * scale, w!(""))?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 let sign = dw.CreateEllipsisTrimmingSign(&f)?;
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
                 f.SetTrimming(&trim, &sign)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                f.SetTextAlignment(align)?;
                 Ok(f)
             }
         };
+        let ui = w!("Segoe UI");
+        let lead = DWRITE_TEXT_ALIGNMENT_LEADING;
+        let trail = DWRITE_TEXT_ALIGNMENT_TRAILING;
         Ok(Fonts {
-            title: make(15.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            sub: make(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            footer: make(11.5, DWRITE_FONT_WEIGHT_NORMAL)?,
-            input: make(19.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            title: make(ui, 15.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
+            sub: make(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
+            label: make(ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, trail)?,
+            footer: make(ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
+            footer_right: make(ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, trail)?,
+            input: make(ui, 20.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
+            // Symbol font present on Windows 10 and 11.
+            glyph: make(w!("Segoe MDL2 Assets"), 16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             dw,
         })
     }
@@ -120,10 +158,14 @@ pub struct Frame<'a> {
     pub scroll: usize,
     pub visible_rows: usize,
     pub hover: Option<usize>,
-    pub footer: &'a str,
+    /// Left: status / match count. Right: key hints.
+    pub footer: (&'a str, &'a str),
     /// Draw the query text too (offscreen rendering has no edit control).
     pub query: Option<&'a str>,
     pub palette: Palette,
+    /// Draw our own 1-px frame (Windows 10; Windows 11 draws one around
+    /// its rounded corners).
+    pub border: bool,
 }
 
 pub trait IconSource {
@@ -140,104 +182,190 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// Segoe MDL2 Assets code points.
+const GLYPH_SEARCH: &str = "\u{E721}";
+const GLYPH_GLOBE: &str = "\u{E774}";
+const GLYPH_COMMAND: &str = "\u{E756}";
+const GLYPH_FOLDER: &str = "\u{E8B7}";
+const GLYPH_PAGE: &str = "\u{E7C3}";
+
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::App => "App",
+        Kind::Folder => "Folder",
+        Kind::File => "File",
+        Kind::Command => "Command",
+        Kind::Web => "Web",
+        Kind::Favorite => "Favorite",
+        Kind::Recent => "Recent",
+    }
+}
+
 pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, icons: &mut dyn IconSource) -> Result<()> {
     let p = f.palette;
+    let s = lay.scale;
     let rows = f.visible_rows.min(f.items.len().saturating_sub(f.scroll));
     let h = lay.height(f.visible_rows.max(rows));
     let text = brush(rt, p.text)?;
     let sub = brush(rt, p.subtext)?;
     let accent = brush(rt, p.accent)?;
     let sel = brush(rt, p.selected)?;
-    let input_bg = brush(rt, p.input_bg)?;
+    let hover = brush(rt, blend(p.bg, p.selected))?;
     let border = brush(rt, p.border)?;
+    let badge = brush(rt, p.badge)?;
+    let draw_text = |t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, b: &ID2D1SolidColorBrush| {
+        let w = wide(t);
+        // SAFETY: drawing between BeginDraw/EndDraw.
+        unsafe { rt.DrawText(&w, fmt, &r, b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    };
     // SAFETY: drawing calls between BeginDraw/EndDraw issued by the caller.
     unsafe {
         rt.Clear(Some(&color(p.bg)));
-        rt.DrawRectangle(&rect(0.5, 0.5, lay.width - 0.5, h - 0.5), &border, 1.0, None);
-        let input = D2D1_ROUNDED_RECT { rect: rect(lay.pad, lay.pad, lay.width - lay.pad, lay.pad + lay.input_h), radiusX: 6.0 * lay.scale, radiusY: 6.0 * lay.scale };
-        rt.FillRoundedRectangle(&input, &input_bg);
-        if let Some(q) = f.query {
-            let (s, b) = if q.is_empty() { ("Search apps, files, folders, web…", &sub) } else { (q, &text) };
-            let w = wide(s);
-            rt.DrawText(
-                &w,
-                &fonts.input,
-                &rect(lay.pad * 2.0, lay.pad, lay.width - lay.pad * 2.0, lay.pad + lay.input_h),
-                b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        if f.border {
+            rt.DrawRectangle(&rect(0.5, 0.5, lay.width - 0.5, h - 0.5), &border, 1.0, None);
         }
+
+        // Query area: search glyph, (offscreen) query text, divider.
+        draw_text(GLYPH_SEARCH, &fonts.glyph, rect(16.0 * s, 0.0, 40.0 * s, lay.input_h), &sub);
+        if let Some(q) = f.query {
+            let (t, b) = if q.is_empty() { ("Search apps, files, folders, web…", &sub) } else { (q, &text) };
+            draw_text(t, &fonts.input, rect(lay.input_text_left(), 0.0, lay.width - 16.0 * s, lay.input_h), b);
+        }
+        let line = |y: f32| rt.FillRectangle(&rect(0.0, y, lay.width, y + s.max(1.0)), &border);
+        line(lay.input_h - s.max(1.0));
+
+        // Rows.
+        let radius = 8.0 * s;
         for (i, item) in f.items.iter().enumerate().skip(f.scroll).take(rows) {
             let row = i - f.scroll;
             let top = lay.list_top() + row as f32 * lay.row_h;
-            let r = rect(lay.pad * 0.5, top, lay.width - lay.pad * 0.5, top + lay.row_h);
-            if i == f.selected {
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 5.0 * lay.scale, radiusY: 5.0 * lay.scale }, &sel);
+            let r = rect(lay.pad, top + 1.0 * s, lay.width - lay.pad, top + lay.row_h - 1.0 * s);
+            let selected = i == f.selected;
+            if selected {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &sel);
             } else if f.hover == Some(i) {
-                let hover = brush(rt, blend(p.bg, p.selected))?;
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 5.0 * lay.scale, radiusY: 5.0 * lay.scale }, &hover);
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &hover);
             }
-            // Icon.
-            let ix = lay.pad * 1.5;
+            // Icon (shell icon, or a symbol for web searches / commands).
+            let ix = lay.pad + 12.0 * s;
             let iy = top + (lay.row_h - lay.icon) / 2.0;
+            let icon_rect = rect(ix, iy, ix + lay.icon, iy + lay.icon);
             match icons.icon(rt, item) {
-                Some(bmp) => rt.DrawBitmap(&bmp, Some(&rect(ix, iy, ix + lay.icon, iy + lay.icon)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                Some(bmp) => rt.DrawBitmap(&bmp, Some(&icon_rect), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
                 None => {
                     let glyph = match item.kind {
-                        Kind::Web => "🌐",
-                        Kind::Command => "⌘",
-                        Kind::Folder | Kind::Favorite | Kind::Recent => "📁",
-                        _ => "📄",
+                        Kind::Web => GLYPH_GLOBE,
+                        Kind::Command => GLYPH_COMMAND,
+                        Kind::Folder | Kind::Favorite | Kind::Recent => GLYPH_FOLDER,
+                        _ => GLYPH_PAGE,
                     };
-                    let g = wide(glyph);
-                    rt.DrawText(&g, &fonts.title, &rect(ix, iy, ix + lay.icon, iy + lay.icon), &accent, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                    let chip = D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 6.0 * s, radiusY: 6.0 * s };
+                    rt.FillRoundedRectangle(&chip, if selected { &hover } else { &sel });
+                    draw_text(glyph, &fonts.glyph, icon_rect, &accent);
                 }
             }
+            // Right: an "Enter" key cap on the selected row, the kind elsewhere.
+            let label_w = 84.0 * s;
+            let right = lay.width - lay.pad - 12.0 * s;
+            let label_r = rect(right - label_w, top, right, top + lay.row_h);
+            if selected {
+                key_cap(rt, fonts, "Enter", D2D_POINT_2F { x: right, y: top + lay.row_h / 2.0 }, s, &border, &sub)?;
+            } else {
+                draw_text(kind_label(item.kind), &fonts.label, label_r, &badge);
+            }
             // Title with highlighted ranges, subtitle below.
-            let tx = ix + lay.icon + lay.pad;
-            let tw = lay.width - tx - lay.pad * 5.0;
+            let tx = ix + lay.icon + 12.0 * s;
+            let tw = (label_r.left - 8.0 * s - tx).max(10.0);
             let title = wide(&item.title);
-            let layout = fonts.dw.CreateTextLayout(&title, &fonts.title, tw, lay.row_h * 0.55)?;
+            let layout = fonts.dw.CreateTextLayout(&title, &fonts.title, tw, lay.row_h * 0.5)?;
             for (start, len) in crate::portable::utf16_ranges(&item.title, &item.highlight) {
                 let range = DWRITE_TEXT_RANGE { startPosition: start, length: len };
-                layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+                layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
                 layout.SetDrawingEffect(&accent.cast::<windows::core::IUnknown>()?, range)?;
             }
-            rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: top + lay.row_h * 0.06 }, &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            let subtitle = wide(&item.subtitle);
-            rt.DrawText(
-                &subtitle,
-                &fonts.sub,
-                &rect(tx, top + lay.row_h * 0.52, tx + tw, top + lay.row_h * 0.95),
-                &sub,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            // Kind badge on the right.
-            let badge = match item.kind {
-                Kind::App => "App",
-                Kind::Folder => "Folder",
-                Kind::File => "File",
-                Kind::Command => "Command",
-                Kind::Web => "Web",
-                Kind::Favorite => "Favorite",
-                Kind::Recent => "Recent",
-            };
-            let b = wide(badge);
-            let bb = brush(rt, p.badge)?;
-            rt.DrawText(
-                &b,
-                &fonts.footer,
-                &rect(lay.width - lay.pad * 5.5, top, lay.width - lay.pad, top + lay.row_h),
-                &bb,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: top + lay.row_h * 0.07 }, &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let subtitle = fit_path(fonts, &item.subtitle, tw);
+            draw_text(&subtitle, &fonts.sub, rect(tx, top + lay.row_h * 0.5, tx + tw, top + lay.row_h * 0.92), &sub);
         }
-        let fy = lay.list_top() + f.visible_rows.max(rows) as f32 * lay.row_h;
-        let foot = wide(f.footer);
-        rt.DrawText(&foot, &fonts.footer, &rect(lay.pad, fy, lay.width - lay.pad, fy + lay.footer_h), &sub, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+        // Scroll position when there are more rows than fit.
+        if f.items.len() > f.visible_rows && f.visible_rows > 0 {
+            let track_top = lay.list_top();
+            let track_h = f.visible_rows as f32 * lay.row_h;
+            let thumb_h = (track_h * f.visible_rows as f32 / f.items.len() as f32).max(24.0 * s);
+            let max_scroll = (f.items.len() - f.visible_rows) as f32;
+            let y = track_top + (track_h - thumb_h) * (f.scroll as f32 / max_scroll).min(1.0);
+            let x = lay.width - 4.0 * s;
+            let thumb = D2D1_ROUNDED_RECT { rect: rect(x - 1.5 * s, y, x + 1.5 * s, y + thumb_h), radiusX: 1.5 * s, radiusY: 1.5 * s };
+            rt.FillRoundedRectangle(&thumb, &border);
+        }
+
+        // Footer: divider, status left, key hints right.
+        let fy = h - lay.footer_h;
+        if rows > 0 {
+            line(fy); // (with no rows the query divider already separates)
+        }
+        let fr = rect(16.0 * s, fy, lay.width - 16.0 * s, h);
+        draw_text(f.footer.0, &fonts.footer, fr, &sub);
+        draw_text(f.footer.1, &fonts.footer_right, fr, &badge);
+    }
+    Ok(())
+}
+
+/// Width of `t` in `fmt`.
+fn text_width(fonts: &Fonts, fmt: &IDWriteTextFormat, t: &str) -> f32 {
+    let w = wide(t);
+    // SAFETY: plain DirectWrite layout + metrics query.
+    unsafe {
+        fonts
+            .dw
+            .CreateTextLayout(&w, fmt, 100_000.0, 100.0)
+            .and_then(|l| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).map(|_| m.widthIncludingTrailingWhitespace)
+            })
+            .unwrap_or(0.0)
+    }
+}
+
+/// Shorten a path in the middle so the informative end stays visible:
+/// `C:\Users\me\…\project\src`. Other text is returned unchanged
+/// (DirectWrite trims it at the end).
+fn fit_path(fonts: &Fonts, path: &str, max_w: f32) -> String {
+    let is_path = path.len() > 3 && (path.as_bytes()[1] == b':' || path.starts_with("\\\\"));
+    if !is_path || text_width(fonts, &fonts.sub, path) <= max_w {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    if parts.len() < 3 {
+        return path.to_string();
+    }
+    // Keep the root and as many trailing components as fit.
+    let head = parts[0];
+    let mut best = format!("{head}\\…\\{}", parts[parts.len() - 1]);
+    for k in (1..parts.len() - 1).rev() {
+        let candidate = format!("{head}\\…\\{}", parts[k..].join("\\"));
+        if text_width(fonts, &fonts.sub, &candidate) <= max_w {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// A small outlined key cap (`Enter`) whose right edge / vertical centre is `at`.
+fn key_cap(rt: &ID2D1RenderTarget, fonts: &Fonts, key: &str, at: D2D_POINT_2F, s: f32, frame: &ID2D1SolidColorBrush, ink: &ID2D1SolidColorBrush) -> Result<()> {
+    let (right, cy) = (at.x, at.y);
+    let tw = text_width(fonts, &fonts.footer, key);
+    let (w, h) = (tw + 14.0 * s, 20.0 * s);
+    let r = rect(right - w, cy - h / 2.0, right, cy + h / 2.0);
+    let k = wide(key);
+    // SAFETY: drawing between BeginDraw/EndDraw.
+    unsafe {
+        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0 * s, radiusY: 4.0 * s }, frame, s.max(1.0), None);
+        let inner = rect(r.left + 7.0 * s, r.top, r.right - 7.0 * s, r.bottom);
+        rt.DrawText(&k, &fonts.footer, &inner, ink, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
     Ok(())
 }

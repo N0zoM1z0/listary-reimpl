@@ -133,6 +133,12 @@ pub struct App {
     last_query: String,
     in_modal: bool,
     pub qs: quickswitch::QuickSwitch,
+    /// Generation of the results on screen.
+    shown: u64,
+    /// Test window (`--screenshot-launcher`): invisible, never activated.
+    hidden: bool,
+    /// Windows 11 rounds (and frames) the window for us.
+    rounded: bool,
 }
 
 thread_local! {
@@ -201,7 +207,7 @@ impl App {
             if !self.edit_brush.is_invalid() {
                 let _ = DeleteObject(self.edit_brush);
             }
-            self.edit_brush = CreateSolidBrush(colorref(self.palette.input_bg));
+            self.edit_brush = CreateSolidBrush(colorref(self.palette.bg));
         }
     }
 
@@ -218,19 +224,23 @@ impl App {
         let w = self.lay.width as i32;
         // SAFETY: resizing our own windows.
         unsafe {
+            // WM_SIZE arrives while the app state is borrowed (with_app
+            // fails there), so the render target is resized right here.
             let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let fh = (24.0 * self.lay.scale) as i32;
-            let x = (self.lay.pad * 2.0) as i32;
-            let y = (self.lay.pad + (self.lay.input_h - fh as f32) / 2.0) as i32;
-            let _ = MoveWindow(self.edit, x, y, w - x * 2, fh, true);
+            // The edit control sits after the search glyph, centred in the query area.
+            let fh = (self.lay.input_font_px() * 1.4) as i32;
+            let x = self.lay.input_text_left() as i32;
+            let y = ((self.lay.input_h - fh as f32) / 2.0) as i32;
+            let _ = MoveWindow(self.edit, x, y, w - x - (16.0 * self.lay.scale) as i32, fh, true);
         }
+        self.resize_target();
     }
 
     fn make_edit_font(&mut self) {
         // SAFETY: GDI font for our edit control; the old one is deleted.
         unsafe {
             let font = CreateFontW(
-                -(19.0 * self.lay.scale) as i32,
+                -(self.lay.input_font_px() as i32),
                 0,
                 0,
                 0,
@@ -286,6 +296,7 @@ impl App {
         }
         self.items = r.items;
         self.total_files = r.total_files;
+        self.shown = g;
         self.selected = 0;
         self.scroll = 0;
         self.relayout();
@@ -299,13 +310,14 @@ impl App {
         }
     }
 
-    fn footer(&self) -> String {
-        let status = self.shared.index.status();
-        if self.last_query.trim().is_empty() {
-            format!("{status}   ·   ↑↓ select   Enter open   Ctrl+Enter reveal   → actions   Esc close")
+    /// (left, right) footer text: status or match count, key hints.
+    fn footer(&self) -> (String, String) {
+        let left = if self.last_query.trim().is_empty() {
+            self.shared.index.status()
         } else {
-            format!("{} file matches   ·   {status}", self.total_files)
-        }
+            format!("{} file matches", crate::portable::group_digits(self.total_files))
+        };
+        (left, "\u{2191}\u{2193} Select     Enter Open     Ctrl+Enter Folder     \u{2192} Actions".into())
     }
 
     fn paint(&mut self) {
@@ -331,6 +343,7 @@ impl App {
                 self.target = self.factory.CreateHwndRenderTarget(&props, &hprops).ok();
             }
         }
+        self.resize_target();
         if let Some(rt) = self.target.clone() {
             let footer = self.footer();
             let frame = Frame {
@@ -339,9 +352,10 @@ impl App {
                 scroll: self.scroll,
                 visible_rows: self.visible_rows(),
                 hover: self.hover,
-                footer: &footer,
+                footer: (&footer.0, &footer.1),
                 query: None,
                 palette: self.palette,
+                border: !self.rounded,
             };
             let base: ID2D1RenderTarget = rt.cast().expect("hwnd render target is a render target");
             // SAFETY: Begin/EndDraw pair on our render target.
@@ -360,15 +374,17 @@ impl App {
         }
     }
 
+    /// Match the render target to the client area (no-op when it already does).
     fn resize_target(&mut self) {
-        if let Some(rt) = &self.target {
-            let mut rc = RECT::default();
-            // SAFETY: plain query + resize.
-            unsafe {
-                let _ = GetClientRect(self.hwnd, &mut rc);
-                if rt.Resize(&D2D_SIZE_U { width: (rc.right - rc.left) as u32, height: (rc.bottom - rc.top) as u32 }).is_err() {
-                    self.target = None;
-                }
+        let Some(rt) = &self.target else { return };
+        let mut rc = RECT::default();
+        // SAFETY: plain query + resize.
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            let want = D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 };
+            let have = rt.GetPixelSize();
+            if (have.width, have.height) != (want.width, want.height) && rt.Resize(&want).is_err() {
+                self.target = None;
             }
         }
     }
@@ -409,6 +425,11 @@ impl App {
                     x = (r.left + r.right - w) / 2;
                     y = (r.top + (r.bottom - r.top) / 3).min(wa.bottom - 300);
                 }
+            }
+            if self.hidden {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                self.visible = true;
+                return;
             }
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
             force_foreground(self.hwnd);
@@ -675,7 +696,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 // SAFETY: setting colours on the DC handed to us.
                 unsafe {
                     SetTextColor(hdc, colorref(a.palette.text));
-                    SetBkColor(hdc, colorref(a.palette.input_bg));
+                    SetBkColor(hdc, colorref(a.palette.bg));
                 }
                 a.edit_brush
             })?;
@@ -941,6 +962,9 @@ pub fn run() -> windows::core::Result<()> {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--screenshot-launcher") {
+        return screenshot_launcher(&args, i);
+    }
     if let Some(i) = args.iter().position(|a| a == "--screenshot-search") {
         return crate::searchwin::screenshot(&args, i);
     }
@@ -987,8 +1011,31 @@ pub fn run() -> windows::core::Result<()> {
     let index = IndexService::start(store.clone(), settings.clone());
     let shared = Arc::new(Shared::new(index, settings.clone(), history, store));
 
+    let hwnd = create_launcher(shared.clone(), false)?;
+
+    tray::add(hwnd);
+    let _hook = hotkey::install(hwnd, &hotkey_config(&settings))?;
+    register_hotkeys(hwnd, &settings);
+    let _qs_hook = quickswitch::install(hwnd);
+    if args.iter().any(|a| a == "--show") {
+        post(hwnd, WM_APP_SHOW, 0, 0);
+    }
+
+    let mut msg = MSG::default();
+    // SAFETY: standard message loop.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+/// Create the launcher window, its edit box, the search worker and the app state.
+fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<HWND> {
     // SAFETY: window class registration and creation for this module's procs.
-    let (hwnd, edit) = unsafe {
+    let (hwnd, edit, rounded) = unsafe {
         let instance = GetModuleHandleW(None)?;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1000,8 +1047,9 @@ pub fn run() -> windows::core::Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        let ex = if hidden { WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE } else { WS_EX_TOOLWINDOW | WS_EX_TOPMOST };
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            ex,
             CLASS,
             w!("listary-reimpl"),
             WS_POPUP | WS_CLIPCHILDREN,
@@ -1014,8 +1062,12 @@ pub fn run() -> windows::core::Result<()> {
             instance,
             None,
         )?;
+        if hidden {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        }
         let pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
+        // Fails before Windows 11: then we draw our own frame.
+        let rounded = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4).is_ok();
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -1033,7 +1085,7 @@ pub fn run() -> windows::core::Result<()> {
         let cue = wide("Search apps, files, folders, web…");
         SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
-        (hwnd, edit)
+        (hwnd, edit, rounded)
     };
 
     let (tx, rx) = channel();
@@ -1069,6 +1121,9 @@ pub fn run() -> windows::core::Result<()> {
         last_query: String::new(),
         in_modal: false,
         qs: quickswitch::QuickSwitch::default(),
+        shown: 0,
+        hidden,
+        rounded,
     };
     app.lay = Layout::new(app.scale());
     app.fonts = Fonts::new(app.lay.scale)?;
@@ -1076,24 +1131,48 @@ pub fn run() -> windows::core::Result<()> {
     app.apply_theme();
     app.relayout();
     APP.with(|a| *a.borrow_mut() = Some(app));
+    Ok(hwnd)
+}
 
-    tray::add(hwnd);
-    let _hook = hotkey::install(hwnd, &hotkey_config(&settings))?;
-    register_hotkeys(hwnd, &settings);
-    let _qs_hook = quickswitch::install(hwnd);
-    if args.iter().any(|a| a == "--show") {
-        post(hwnd, WM_APP_SHOW, 0, 0);
+/// `--screenshot-launcher <out.png> [--query q] [--index snapshot] [--dark]`:
+/// the real launcher window (invisible, never activated) over a saved
+/// index, through the same layout / resize / HWND render path the user
+/// sees, captured once the results are on screen.
+fn screenshot_launcher(args: &[String], at: usize) -> windows::core::Result<()> {
+    let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let out = args.get(at + 1).cloned().unwrap_or_else(|| "launcher.png".into());
+    let store = Store::default_location();
+    let mut settings = store.load_settings().unwrap_or_default();
+    settings.appearance.theme = if args.iter().any(|a| a == "--dark") { Theme::Dark } else { Theme::Light };
+    settings.appearance.launcher_position = None;
+    let index_path = arg("--index").map(std::path::PathBuf::from).unwrap_or_else(|| store.index_path());
+    let table = lr_index::FileTable::load(&index_path).unwrap_or_default();
+    let n = table.len();
+    let index = IndexService::from_table(store.clone(), table, format!("{} items indexed", crate::portable::group_digits(n)));
+    *index.apps.write().unwrap() = crate::indexer::apps_table();
+    let history = store.load_history().unwrap_or_default();
+    let scratch = Store::new(std::env::temp_dir().join("listary-reimpl-screenshot"));
+    let shared = Arc::new(Shared::new(index, settings, history, scratch));
+    let hwnd = create_launcher(shared, true)?;
+    let query = arg("--query").unwrap_or_default();
+    with_app(|a| a.show(HWND::default(), Some(&query)));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while with_app(|a| a.shown != a.generation).unwrap_or(false) && std::time::Instant::now() < end {
+        crate::util::pump_for(std::time::Duration::from_millis(50));
     }
-
-    let mut msg = MSG::default();
-    // SAFETY: standard message loop.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    crate::util::pump_for(std::time::Duration::from_millis(600));
+    let r = crate::screenshot::capture_window(hwnd, &out);
+    if let Some((rows, size)) = with_app(|a| {
+        let mut rc = RECT::default();
+        // SAFETY: plain query.
+        unsafe {
+            let _ = GetClientRect(a.hwnd, &mut rc);
         }
+        (a.items.len(), (rc.right, rc.bottom, a.scale()))
+    }) {
+        println!("{rows} items, client {}x{} at scale {:.2}", size.0, size.1, size.2);
     }
-    Ok(())
+    r
 }
 
 /// Optional: read the installed Listary's pinyin table in place

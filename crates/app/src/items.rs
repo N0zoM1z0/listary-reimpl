@@ -101,6 +101,11 @@ pub fn run(query: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut File
     apps(trimmed, ctx, &mut items);
     favorites(trimmed, ctx, &mut items);
     let total_files = files(trimmed, ctx, cancel, cache, &mut items);
+    // A Start Menu shortcut found as an app is not listed again as a file.
+    let app_targets: Vec<String> = items.iter().filter(|i| i.kind == Kind::App).map(|i| i.target.to_lowercase()).collect();
+    if !app_targets.is_empty() {
+        items.retain(|i| i.kind != Kind::File || !app_targets.contains(&i.target.to_lowercase()));
+    }
     let shown = items.iter().filter(|i| matches!(i.kind, Kind::File | Kind::Folder)).count();
     if total_files > shown {
         // The reference's "More results for …": every match, in the search window.

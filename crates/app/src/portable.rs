@@ -42,3 +42,17 @@ pub fn utf16_ranges(s: &str, ranges: &[std::ops::Range<usize>]) -> Vec<(u32, u32
     ranges.iter().map(|r| (to16(r.start), to16(r.end) - to16(r.start))).collect()
 }
 
+
+/// `597164` → `597,164`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}

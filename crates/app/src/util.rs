@@ -47,3 +47,20 @@ pub fn log(msg: &str) {
         }
     }
 }
+
+/// Run this thread's message loop for `d` (offscreen checks).
+pub fn pump_for(d: std::time::Duration) {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let end = std::time::Instant::now() + d;
+    let mut msg = MSG::default();
+    while std::time::Instant::now() < end {
+        // SAFETY: standard message pumping on this thread.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
