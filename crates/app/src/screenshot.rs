@@ -76,6 +76,7 @@ pub fn run(args: &[String], at: usize) -> Result<()> {
             query: Some(query),
             palette: if dark { DARK } else { LIGHT },
             border: false,
+            chip: None,
         };
         rt.BeginDraw();
         render::draw(&rt, &fonts, &lay, &frame, &mut icons)?;
@@ -134,3 +135,4 @@ pub fn capture_window(hwnd: windows::Win32::Foundation::HWND, out: &str) -> Resu
         save_png(&wic, &bitmap?.cast()?, w as u32, h as u32, out)
     }
 }
+

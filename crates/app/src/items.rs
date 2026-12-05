@@ -22,6 +22,10 @@ pub enum Kind {
     Web,
     Favorite,
     Recent,
+    /// An action on a file / folder (action mode).
+    Action,
+    /// A non-selectable group title (action mode).
+    Header,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +42,8 @@ pub struct Item {
     /// Byte ranges of `title` to highlight.
     pub highlight: Vec<Range<usize>>,
     pub score: i64,
+    /// Symbol drawn instead of a shell icon (Segoe MDL2 Assets).
+    pub glyph: Option<&'static str>,
 }
 
 impl Item {
@@ -52,12 +58,30 @@ impl Item {
             builtin: None,
             highlight: Vec::new(),
             score: 0,
+            glyph: None,
         }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows UI modules
     pub fn is_path(&self) -> bool {
         matches!(self.kind, Kind::File | Kind::Folder | Kind::App | Kind::Favorite | Kind::Recent)
+    }
+
+    /// A file or folder result for `path` (used outside the launcher).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn path_item(kind: Kind, name: &str, path: &str) -> Item {
+        Item::new(kind, name, "", path)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, Kind::Folder | Kind::Favorite | Kind::Recent)
+    }
+
+    /// Rows the selection can land on.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn selectable(&self) -> bool {
+        self.kind != Kind::Header
     }
 }
 
@@ -322,6 +346,114 @@ fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache,
     outcome.total
 }
 
+// ---------------------------------------------------------------- actions
+
+/// What an action item does (`Item::builtin` carries `act:<id>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum ActionId {
+    OpenFolder,
+    Copy,
+    Cut,
+    CopyPath,
+    CopyName,
+    RunAsAdmin,
+    /// `Settings::actions[i]`.
+    Custom(usize),
+    /// A Windows context-menu command (offset from the first command id).
+    Shell(u32),
+}
+
+impl ActionId {
+    fn encode(self) -> String {
+        match self {
+            ActionId::OpenFolder => "act:open_folder".into(),
+            ActionId::Copy => "act:copy".into(),
+            ActionId::Cut => "act:cut".into(),
+            ActionId::CopyPath => "act:copy_path".into(),
+            ActionId::CopyName => "act:copy_name".into(),
+            ActionId::RunAsAdmin => "act:admin".into(),
+            ActionId::Custom(i) => format!("act:custom:{i}"),
+            ActionId::Shell(c) => format!("act:shell:{c}"),
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn decode(s: &str) -> Option<ActionId> {
+        let rest = s.strip_prefix("act:")?;
+        Some(match rest {
+            "open_folder" => ActionId::OpenFolder,
+            "copy" => ActionId::Copy,
+            "cut" => ActionId::Cut,
+            "copy_path" => ActionId::CopyPath,
+            "copy_name" => ActionId::CopyName,
+            "admin" => ActionId::RunAsAdmin,
+            _ => {
+                if let Some(i) = rest.strip_prefix("custom:") {
+                    ActionId::Custom(i.parse().ok()?)
+                } else {
+                    ActionId::Shell(rest.strip_prefix("shell:")?.parse().ok()?)
+                }
+            }
+        })
+    }
+}
+
+/// Extensions that "Run as administrator" makes sense for.
+const RUNNABLE: [&str; 9] = ["exe", "lnk", "bat", "cmd", "msi", "ps1", "com", "msc", "appref-ms"];
+
+/// The action list for `target` (the reference's action mode): built-in
+/// actions, the user's actions, then the Windows context menu (`shell`:
+/// `None` while it is still loading). `query` filters by title.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn action_items(target: &Item, settings: &Settings, shell: Option<&[(String, u32)]>, query: &str) -> Vec<Item> {
+    let ext = target.target.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let runnable = target.kind == Kind::App || (!target.is_folder() && RUNNABLE.contains(&ext.as_str()));
+    let mut built: Vec<(ActionId, String, &'static str, &'static str)> = vec![
+        (ActionId::OpenFolder, "Open containing folder".into(), "Ctrl+Enter", "\u{E838}"),
+        (ActionId::Copy, "Copy".into(), "", "\u{E8C8}"),
+        (ActionId::Cut, "Cut".into(), "", "\u{E8C6}"),
+        (ActionId::CopyPath, "Copy path".into(), "Ctrl+Shift+C", "\u{E71B}"),
+        (ActionId::CopyName, if target.is_folder() { "Copy folder name".into() } else { "Copy file name".into() }, "", "\u{E8AC}"),
+    ];
+    if runnable {
+        built.push((ActionId::RunAsAdmin, "Run as administrator".into(), "Shift+Enter", "\u{E7EF}"));
+    }
+    for (i, a) in settings.actions.iter().enumerate().filter(|(_, a)| a.enabled) {
+        built.push((ActionId::Custom(i), a.title.clone(), "", "\u{E756}"));
+    }
+    let q = query.trim();
+    let m = (!q.is_empty()).then(|| Matcher::new(q, MatcherKind::Fuzzy));
+    let make = |id: ActionId, title: String, hint: &str, glyph: &'static str| -> Option<Item> {
+        let highlight = match &m {
+            Some(m) => m.find(&title)?.ranges,
+            None => Vec::new(),
+        };
+        let mut it = Item::new(Kind::Action, title, hint, target.target.clone());
+        it.builtin = Some(id.encode());
+        it.glyph = Some(glyph);
+        it.highlight = highlight;
+        Some(it)
+    };
+    let mut out: Vec<Item> = built.into_iter().filter_map(|(id, t, h, g)| make(id, t, h, g)).collect();
+    match shell {
+        None => {
+            out.push(Item::new(Kind::Header, "Context menu", "", ""));
+            if m.is_none() {
+                out.push(Item::new(Kind::Header, "Loading…", "", ""));
+            }
+        }
+        Some(entries) => {
+            let found: Vec<Item> = entries.iter().filter_map(|(t, c)| make(ActionId::Shell(*c), t.clone(), "", "\u{E712}")).collect();
+            if !found.is_empty() {
+                out.push(Item::new(Kind::Header, "Context menu", "", ""));
+                out.extend(found);
+            }
+        }
+    }
+    out
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
@@ -338,6 +470,32 @@ fn percent_encode(s: &str) -> String {
 mod tests {
     use super::*;
     use lr_core::FileAttributes;
+
+    #[test]
+    fn actions() {
+        let s = Settings::default();
+        let file = Item::new(Kind::File, "setup.exe", r"C:\dl", r"C:\dl\setup.exe");
+        let titles = |v: &[Item]| v.iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+        let all = action_items(&file, &s, None, "");
+        assert_eq!(titles(&all)[..6], ["Open containing folder", "Copy", "Cut", "Copy path", "Copy file name", "Run as administrator"]);
+        assert!(all.iter().any(|i| i.title == "Edit with VS Code"));
+        assert_eq!(all.last().unwrap().kind, Kind::Header); // "Loading…"
+        for it in all.iter().filter(|i| i.kind == Kind::Action) {
+            assert_eq!(ActionId::decode(it.builtin.as_deref().unwrap()).map(|a| a.encode()), it.builtin);
+        }
+        // Folders: no "Run as administrator"; the context menu fills in later.
+        let folder = Item::new(Kind::Folder, "docs", r"C:\", r"C:\docs");
+        let shell = vec![("Open in Terminal".to_string(), 7u32), ("Properties".to_string(), 9)];
+        let v = action_items(&folder, &s, Some(&shell), "");
+        assert!(!v.iter().any(|i| i.title == "Run as administrator"));
+        assert_eq!(titles(&v)[v.len() - 3..], ["Context menu", "Open in Terminal", "Properties"]);
+        // Typing filters every group.
+        let v = action_items(&folder, &s, Some(&shell), "prop");
+        assert_eq!(titles(&v), ["Context menu", "Properties"]);
+        assert_eq!(ActionId::decode(v[1].builtin.as_deref().unwrap()), Some(ActionId::Shell(9)));
+        let v = action_items(&folder, &s, Some(&shell), "cp");
+        assert!(titles(&v).contains(&"Copy path".to_string()));
+    }
 
     #[test]
     fn pipeline() {

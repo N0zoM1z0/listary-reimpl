@@ -101,6 +101,11 @@ impl Layout {
     pub fn input_text_left(&self) -> f32 {
         52.0 * self.scale
     }
+    /// Rows of the action list are single-line.
+    pub fn with_compact_rows(mut self, compact: bool) -> Layout {
+        self.row_h = if compact { 40.0 } else { 52.0 } * self.scale;
+        self
+    }
     /// Height of the query font (the edit control's font, in pixels).
     pub fn input_font_px(&self) -> f32 {
         20.0 * self.scale
@@ -116,6 +121,8 @@ pub struct Fonts {
     footer_right: IDWriteTextFormat,
     input: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
+    chip: IDWriteTextFormat,
+    header: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -147,6 +154,8 @@ impl Fonts {
             input: make(ui, 20.0, DWRITE_FONT_WEIGHT_NORMAL, lead)?,
             // Symbol font present on Windows 10 and 11.
             glyph: make(w!("Segoe MDL2 Assets"), 16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            chip: make(ui, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
+            header: make(ui, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead)?,
             dw,
         })
     }
@@ -166,11 +175,17 @@ pub struct Frame<'a> {
     /// Draw our own 1-px frame (Windows 10; Windows 11 draws one around
     /// its rounded corners).
     pub border: bool,
+    /// Action mode: the item the actions apply to, shown before the query.
+    pub chip: Option<&'a str>,
 }
 
 pub trait IconSource {
     /// Bitmap for `item`, created for `rt` (None = draw a glyph instead).
     fn icon(&mut self, rt: &ID2D1RenderTarget, item: &Item) -> Option<ID2D1Bitmap>;
+    /// The icon is still loading (leave its place empty for now).
+    fn pending(&self, _item: &Item) -> bool {
+        false
+    }
 }
 
 fn brush(rt: &ID2D1RenderTarget, rgb: u32) -> Result<ID2D1SolidColorBrush> {
@@ -198,7 +213,18 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Web => "Web",
         Kind::Favorite => "Favorite",
         Kind::Recent => "Recent",
+        Kind::Action | Kind::Header => "",
     }
+}
+
+/// Width of the action-mode chip (`name ›`) shown before the query.
+pub fn chip_width(fonts: &Fonts, label: &str, scale: f32) -> f32 {
+    text_width(fonts, &fonts.chip, &chip_text(label)) + 20.0 * scale
+}
+
+fn chip_text(label: &str) -> String {
+    let short: String = if label.chars().count() > 28 { label.chars().take(27).chain(['…']).collect() } else { label.to_string() };
+    format!("{short}  \u{203A}")
 }
 
 pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, icons: &mut dyn IconSource) -> Result<()> {
@@ -227,9 +253,19 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
 
         // Query area: search glyph, (offscreen) query text, divider.
         draw_text(GLYPH_SEARCH, &fonts.glyph, rect(16.0 * s, 0.0, 40.0 * s, lay.input_h), &sub);
+        let mut qx = lay.input_text_left();
+        if let Some(label) = f.chip {
+            let w = chip_width(fonts, label, s);
+            let (ch, cy) = (30.0 * s, lay.input_h / 2.0);
+            let r = rect(qx, cy - ch / 2.0, qx + w, cy + ch / 2.0);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0 * s, radiusY: 6.0 * s }, &sel);
+            draw_text(&chip_text(label), &fonts.chip, rect(r.left + 10.0 * s, r.top, r.right - 6.0 * s, r.bottom), &accent);
+            qx += w + 10.0 * s;
+        }
         if let Some(q) = f.query {
-            let (t, b) = if q.is_empty() { ("Search apps, files, folders, web…", &sub) } else { (q, &text) };
-            draw_text(t, &fonts.input, rect(lay.input_text_left(), 0.0, lay.width - 16.0 * s, lay.input_h), b);
+            let hint = if f.chip.is_some() { "Search actions…" } else { "Search apps, files, folders, web…" };
+            let (t, b) = if q.is_empty() { (hint, &sub) } else { (q, &text) };
+            draw_text(t, &fonts.input, rect(qx, 0.0, lay.width - 16.0 * s, lay.input_h), b);
         }
         let line = |y: f32| rt.FillRectangle(&rect(0.0, y, lay.width, y + s.max(1.0)), &border);
         line(lay.input_h - s.max(1.0));
@@ -239,6 +275,12 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
         for (i, item) in f.items.iter().enumerate().skip(f.scroll).take(rows) {
             let row = i - f.scroll;
             let top = lay.list_top() + row as f32 * lay.row_h;
+            if item.kind == Kind::Header {
+                // Group title: small, muted, aligned with the row text.
+                let x = lay.pad + 12.0 * s;
+                draw_text(&item.title, &fonts.header, rect(x, top + lay.row_h * 0.25, lay.width - lay.pad, top + lay.row_h), &sub);
+                continue;
+            }
             let r = rect(lay.pad, top + 1.0 * s, lay.width - lay.pad, top + lay.row_h - 1.0 * s);
             let selected = i == f.selected;
             if selected {
@@ -247,18 +289,22 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &hover);
             }
             // Icon (shell icon, or a symbol for web searches / commands).
-            let ix = lay.pad + 12.0 * s;
-            let iy = top + (lay.row_h - lay.icon) / 2.0;
-            let icon_rect = rect(ix, iy, ix + lay.icon, iy + lay.icon);
-            match icons.icon(rt, item) {
+            let compact = item.kind == Kind::Action;
+            let icon_size = if compact { 26.0 * s } else { lay.icon };
+            let ix = lay.pad + 12.0 * s + (lay.icon - icon_size) / 2.0;
+            let iy = top + (lay.row_h - icon_size) / 2.0;
+            let icon_rect = rect(ix, iy, ix + icon_size, iy + icon_size);
+            let bitmap = if item.glyph.is_some() { None } else { icons.icon(rt, item) };
+            match bitmap {
                 Some(bmp) => rt.DrawBitmap(&bmp, Some(&icon_rect), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                None if icons.pending(item) => {}
                 None => {
-                    let glyph = match item.kind {
+                    let glyph = item.glyph.unwrap_or(match item.kind {
                         Kind::Web => GLYPH_GLOBE,
                         Kind::Command => GLYPH_COMMAND,
                         Kind::Folder | Kind::Favorite | Kind::Recent => GLYPH_FOLDER,
                         _ => GLYPH_PAGE,
-                    };
+                    });
                     let chip = D2D1_ROUNDED_RECT { rect: icon_rect, radiusX: 6.0 * s, radiusY: 6.0 * s };
                     rt.FillRoundedRectangle(&chip, if selected { &hover } else { &sel });
                     draw_text(glyph, &fonts.glyph, icon_rect, &accent);
@@ -270,18 +316,25 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
             let label_r = rect(right - label_w, top, right, top + lay.row_h);
             if selected {
                 key_cap(rt, fonts, "Enter", D2D_POINT_2F { x: right, y: top + lay.row_h / 2.0 }, s, &border, &sub)?;
+            } else if compact {
+                draw_text(&item.subtitle, &fonts.label, label_r, &badge); // shortcut hint
             } else {
                 draw_text(kind_label(item.kind), &fonts.label, label_r, &badge);
             }
-            // Title with highlighted ranges, subtitle below.
-            let tx = ix + lay.icon + 12.0 * s;
+            // Title with highlighted ranges, subtitle below (one line for actions).
+            let tx = lay.pad + 12.0 * s + lay.icon + 12.0 * s;
             let tw = (label_r.left - 8.0 * s - tx).max(10.0);
             let title = wide(&item.title);
-            let layout = fonts.dw.CreateTextLayout(&title, &fonts.title, tw, lay.row_h * 0.5)?;
+            let line_h = if compact { lay.row_h } else { lay.row_h * 0.5 };
+            let layout = fonts.dw.CreateTextLayout(&title, &fonts.title, tw, line_h)?;
             for (start, len) in crate::portable::utf16_ranges(&item.title, &item.highlight) {
                 let range = DWRITE_TEXT_RANGE { startPosition: start, length: len };
                 layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
                 layout.SetDrawingEffect(&accent.cast::<windows::core::IUnknown>()?, range)?;
+            }
+            if compact {
+                rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: top }, &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                continue;
             }
             rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: top + lay.row_h * 0.07 }, &layout, &text, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let subtitle = fit_path(fonts, &item.subtitle, tw);

@@ -2,20 +2,18 @@
 //! path, and the native shell context menu.
 
 use crate::util::{WStr, log, wide};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IShellFolder,
+    IContextMenu, IShellFolder,
     SEE_MASK_NOASYNC, SHBindToParent, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx};
-use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
-/// `CMINVOKECOMMANDINFOEX` carries UTF-16 verbs (not exported by windows-rs).
-const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
 
 /// `ShellExecuteExW` with an optional verb (`runas` for elevation).
 pub fn shell_execute(hwnd: HWND, target: &str, args: &str, verb: Option<&str>, dir: Option<&str>) -> bool {
@@ -92,42 +90,93 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
 }
 
 /// Show the Explorer context menu of `path` at screen point `pt`.
-pub fn context_menu(hwnd: HWND, path: &str, pt: POINT) -> bool {
-    let Some(abs) = pidl(path) else { return false };
-    let result = (|| -> windows::core::Result<bool> {
-        // SAFETY: COM calls on interfaces obtained here; the menu is destroyed below.
-        unsafe {
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            let folder: IShellFolder = SHBindToParent(abs, Some(&mut child))?;
+/// The shell's `IContextMenu` for `path` (loads its shell extensions).
+pub fn shell_context_menu(hwnd: HWND, path: &str) -> windows::core::Result<IContextMenu> {
+    let abs = pidl(path).ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "bad path"))?;
+    // SAFETY: COM calls on interfaces obtained here; the PIDL is freed below.
+    let r = unsafe {
+        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHBindToParent(abs, Some(&mut child)).and_then(|folder: IShellFolder| {
             let children = [child as *const ITEMIDLIST];
-            let cm: IContextMenu = folder.GetUIObjectOf(hwnd, &children, None)?;
-            let menu = CreatePopupMenu()?;
-            cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL)?;
-            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
-            if cmd > 0 {
-                let verb = (cmd - 1) as usize;
-                let info = CMINVOKECOMMANDINFOEX {
-                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                    hwnd,
-                    lpVerb: PCSTR(verb as *const u8),
-                    lpVerbW: PCWSTR(verb as *const u16),
-                    nShow: SW_SHOWNORMAL.0,
-                    ptInvoke: pt,
-                    ..Default::default()
-                };
-                cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)?;
-            }
-            let _ = DestroyMenu(menu);
-            Ok(cmd > 0)
-        }
-    })();
+            folder.GetUIObjectOf::<_, IContextMenu>(hwnd, &children, None)
+        })
+    };
     // SAFETY: allocated by SHParseDisplayName.
     unsafe { CoTaskMemFree(Some(abs as *const _)) };
-    result.unwrap_or_else(|e| {
-        log(&format!("context menu {path}: {e}"));
-        false
-    })
+    r
+}
+
+/// Put files on the clipboard like Explorer's Copy / Cut (`CF_HDROP` plus
+/// "Preferred DropEffect"), ready to paste into any folder.
+pub fn copy_files(hwnd: HWND, paths: &[&str], cut: bool) -> bool {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::UI::Shell::DROPFILES;
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.encode_utf16());
+        list.push(0);
+    }
+    list.push(0);
+    let header = std::mem::size_of::<DROPFILES>();
+    // SAFETY: standard clipboard sequence; each HGLOBAL belongs to the
+    // clipboard once SetClipboardData succeeds.
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = (|| -> windows::core::Result<()> {
+            let h: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, header + list.len() * 2)?;
+            let base = GlobalLock(h) as *mut u8;
+            let df = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
+            std::ptr::write_unaligned(base as *mut DROPFILES, df);
+            std::ptr::copy_nonoverlapping(list.as_ptr(), base.add(header) as *mut u16, list.len());
+            let _ = GlobalUnlock(h);
+            SetClipboardData(15 /* CF_HDROP */, HANDLE(h.0))?;
+            let fmt = RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect"));
+            let e: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+            *(GlobalLock(e) as *mut u32) = if cut { 2 /* DROPEFFECT_MOVE */ } else { 5 /* COPY | LINK */ };
+            let _ = GlobalUnlock(e);
+            SetClipboardData(fmt, HANDLE(e.0))?;
+            Ok(())
+        })()
+        .is_ok();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Run a user action (`Settings::actions`) on `path`.
+pub fn run_action(hwnd: HWND, action: &lr_settings::model::ActionCommand, path: &str) -> bool {
+    let args = lr_settings::model::expand_action(&action.parameters, path);
+    let program = crate::portable::expand_env(&action.path);
+    shell_execute(hwnd, &program, &args, if action.run_as_admin { Some("runas") } else { None }, None)
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+static LAUNCHER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Task>>> = std::sync::OnceLock::new();
+
+/// Run `f` on the launch thread (STA): opening files, revealing them and
+/// saving history must not hold up the UI while the shell starts programs.
+pub fn in_background(f: impl FnOnce() + Send + 'static) {
+    let tx = LAUNCHER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Task>();
+        std::thread::Builder::new()
+            .name("launch".into())
+            .spawn(move || {
+                // SAFETY: per-thread COM initialisation for ShellExecuteEx & co.
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED | windows::Win32::System::Com::COINIT_DISABLE_OLE1DDE);
+                }
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })
+            .expect("spawn launch thread");
+        std::sync::Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap().send(Box::new(f));
 }
 
 /// `mkdir name` / `touch name` in `folder`; returns the new path.

@@ -64,3 +64,11 @@ pub fn pump_for(d: std::time::Duration) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+/// `LR_TRACE=1`: print how long UI steps take (stderr), for diagnosis.
+pub fn trace(what: &str, since: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("LR_TRACE").is_some()) {
+        eprintln!("[trace] {what}: {:.1} ms", since.elapsed().as_secs_f64() * 1e3);
+    }
+}

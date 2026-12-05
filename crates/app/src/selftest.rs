@@ -19,7 +19,7 @@ const TITLE: &str = "lr-quickswitch-selftest";
 
 static PASSED: AtomicBool = AtomicBool::new(false);
 
-fn window_texts(parent: HWND, class: &str) -> Vec<String> {
+pub(crate) fn window_texts(parent: HWND, class: &str) -> Vec<String> {
     struct Ctx<'a> {
         class: &'a str,
         out: Vec<String>,
@@ -120,5 +120,27 @@ pub fn run(target: &str) -> windows::core::Result<bool> {
         let _ = dlg.Show(None); // returns "cancelled" once the driver closes it
     }
     let _ = worker.join();
-    Ok(PASSED.load(Ordering::SeqCst))
+    let passed = PASSED.load(Ordering::SeqCst);
+    if !passed && another_instance_running() {
+        let note = "a running listary-reimpl may have auto-switched the test dialog (Quick Switch); exit it and run the test again";
+        log(&format!("selftest: {note}"));
+        println!("{note}");
+    }
+    Ok(passed)
+}
+
+/// The tray app holds this mutex while it runs.
+pub(crate) fn another_instance_running() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    // SAFETY: plain open + close of a named mutex.
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\listary-reimpl-single-instance")) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }

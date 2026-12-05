@@ -20,7 +20,7 @@ const ID_IMPORT: usize = 3;
 const ID_FILE: usize = 4;
 const ID_CHECK0: usize = 100;
 
-const CHECKS: [&str; 10] = [
+const CHECKS: [&str; 11] = [
     "Fuzzy matching for file names (acronyms, subsequences)",
     "Rank results by usage history",
     "Hide the launcher when it loses focus",
@@ -31,6 +31,7 @@ const CHECKS: [&str; 10] = [
     "Launcher hotkey again: continue the query in the search window",
     "Work with Files and OneCommander (UI Automation)",
     "Work with WPS file dialogs and WinRAR / Explzh extract dialogs",
+    "Search bar under file dialogs (favorites, history, search)",
 ];
 
 struct State {
@@ -107,7 +108,7 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             s(560),
-            s(680),
+            s(706),
             None,
             None,
             instance,
@@ -154,6 +155,7 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             settings.hotkeys.again_opens_search_window,
             settings.file_apps.files && settings.file_apps.one_commander,
             settings.file_apps.wps_file_dialog && settings.file_apps.winrar_extract_dialog && settings.file_apps.explzh,
+            settings.quick_switch.dialog_bar,
         ];
         let initial = values.to_vec();
         for (c, v) in checks.iter().zip(values) {
@@ -228,6 +230,7 @@ fn save() {
             s.file_apps.winrar_extract_dialog = c[9];
             s.file_apps.explzh = c[9];
         }
+        s.quick_switch.dialog_bar = c[10];
         s.hotkeys.show_file_search = text_of(st.search_hotkey).trim().to_string();
         // SAFETY: plain query.
         let sel = unsafe { SendMessageW(st.theme, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };

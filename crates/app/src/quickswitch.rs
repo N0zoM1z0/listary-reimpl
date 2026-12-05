@@ -82,6 +82,8 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND
     if shellwin::classify(hwnd).is_dialog() {
         post(HWND(TARGET.load(Ordering::SeqCst) as *mut _), WM_APP_DIALOG, 0, hwnd.0 as isize);
     }
+    // The dialog search bar follows every foreground change (show / hide).
+    crate::dialogbar::on_foreground(hwnd);
 }
 
 pub fn install(target: HWND) -> HWINEVENTHOOK {

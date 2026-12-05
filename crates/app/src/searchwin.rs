@@ -53,6 +53,7 @@ pub const WM_SW_RESULTS: u32 = WM_APP + 30;
 const WM_SW_META: u32 = WM_APP + 31;
 const WM_SW_PREVIEW: u32 = WM_APP + 32;
 const WM_SW_KEY: u32 = WM_APP + 33;
+const WM_SW_SHELLMENU: u32 = WM_APP + 34;
 
 const CLASS: PCWSTR = w!("ListaryReimplSearchWindow");
 const PREVIEW_CLASS: PCWSTR = w!("ListaryReimplPreview");
@@ -63,6 +64,7 @@ const SEL_FOCUS: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SE
 const TIMER_PREVIEW: usize = 1;
 const TIMER_LIVE: usize = 2;
 const TIMER_REPAINT: usize = 3;
+const TIMER_MENU: usize = 4;
 
 /// Columns: (settings id, title, right aligned).
 const COLUMNS: [(&str, &str, bool); 4] = [("FileName", "Name", false), ("Path", "Folder", false), ("DateModified", "Date modified", false), ("Size", "Size", true)];
@@ -376,6 +378,10 @@ pub struct SearchWindow {
     meta_tx: Sender<MetaJob>,
     generation: Cell<u64>,
     shown_generation: Cell<u64>,
+    /// The search in flight only refreshes the current results (re-sort,
+    /// F5, index changed): keep scroll, selection, sizes and icons.
+    refreshing: Cell<bool>,
+    title: RefCell<String>,
     query: RefCell<WindowQuery>,
     ids: RefCell<Vec<EntryId>>,
     index_generation: Cell<u64>,
@@ -395,6 +401,12 @@ pub struct SearchWindow {
     palette: Cell<Palette>,
     gdi: RefCell<Gdi>,
     selected_path: RefCell<Option<String>>,
+    /// Context menu read ahead for the selected row (`shellmenu`).
+    menu_seq: Cell<u64>,
+    menu_path: RefCell<String>,
+    menu_entries: RefCell<Option<crate::shellmenu::Entries>>,
+    /// A right click waiting for its menu: where to open it.
+    menu_wait: Cell<Option<POINT>>,
 }
 
 thread_local! {
@@ -553,6 +565,8 @@ impl SearchWindow {
             meta_tx,
             generation: Cell::new(0),
             shown_generation: Cell::new(0),
+            refreshing: Cell::new(false),
+            title: RefCell::new(String::new()),
             query: RefCell::new(WindowQuery { descending: true, ..Default::default() }),
             ids: RefCell::new(Vec::new()),
             index_generation: Cell::new(0),
@@ -571,6 +585,10 @@ impl SearchWindow {
             palette: Cell::new(palette),
             gdi: RefCell::new(Gdi::new(scale, &palette)),
             selected_path: RefCell::new(None),
+            menu_seq: Cell::new(0),
+            menu_path: RefCell::new(String::new()),
+            menu_entries: RefCell::new(None),
+            menu_wait: Cell::new(None),
         });
         SW.with(|w| *w.borrow_mut() = Some(s.clone()));
         s.init_controls(&cfg);
@@ -807,6 +825,7 @@ impl SearchWindow {
         if !keep_view {
             *self.selected_path.borrow_mut() = None;
         }
+        self.refreshing.set(keep_view && self.shown_generation.get() != 0);
         let q = self.query.borrow().clone();
         let _ = self.tx.send(Request { generation: g, query: q });
         self.invalidate_status();
@@ -817,25 +836,49 @@ impl SearchWindow {
         if reply.generation != generation || generation != self.generation.get() {
             return;
         }
-        let keep_view = self.shown_generation.get() != 0 && self.selected_path.borrow().is_some();
-        let keep_id = self.selected_id();
+        let refresh = self.refreshing.replace(false);
         self.shown_generation.set(generation);
         self.elapsed.set(reply.ms);
         self.index_generation.set(reply.index_generation);
+        if refresh && *self.ids.borrow() == reply.results.ids {
+            // Nothing visible changed: leave the list alone (no repaint).
+            self.invalidate_status();
+            return;
+        }
+        let old_sel = self.selected_index();
+        let keep_id = self.selected_id();
         let n = reply.results.ids.len();
         let new_sel = keep_id.and_then(|id| reply.results.ids.iter().position(|&x| x == id));
+        let same_count = self.ids.borrow().len() == n;
         *self.ids.borrow_mut() = reply.results.ids;
         self.rows.borrow_mut().clear();
-        self.meta.borrow_mut().clear();
-        self.requested.borrow_mut().clear();
-        self.backend.meta_generation.fetch_add(1, Ordering::SeqCst);
-        self.backend.meta.lock().unwrap().clear();
+        if refresh {
+            // Sizes and icons are per entry: still valid for the entries that stayed.
+            if self.meta.borrow().len() > 50_000 {
+                self.meta.borrow_mut().clear();
+                self.requested.borrow_mut().clear();
+            }
+        } else {
+            self.meta.borrow_mut().clear();
+            self.requested.borrow_mut().clear();
+            self.backend.meta_generation.fetch_add(1, Ordering::SeqCst);
+            self.backend.meta.lock().unwrap().clear();
+        }
         // SAFETY: list view updates (may call back into us; no borrows held).
         unsafe {
-            let flags = if keep_view { LVSICF_NOSCROLL } else { 0 };
-            SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(n), LPARAM(flags as isize));
-            let sel = if keep_view { new_sel } else { (n > 0).then_some(0) };
-            self.select(sel.map(|i| i as i32), !keep_view);
+            if !(refresh && same_count) {
+                let flags = if refresh { LVSICF_NOSCROLL } else { 0 };
+                SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(n), LPARAM(flags as isize));
+            }
+            if refresh {
+                // Selection follows its entry; untouched when it did not move.
+                let sel = new_sel.map(|i| i as i32);
+                if sel != old_sel {
+                    self.select(sel, false);
+                }
+            } else {
+                self.select((n > 0).then_some(0), true);
+            }
             let _ = InvalidateRect(self.list, None, false);
         }
         self.update_title();
@@ -845,10 +888,14 @@ impl SearchWindow {
     fn update_title(&self) {
         let q = self.query.borrow().text.trim().to_string();
         let t = if q.is_empty() { "Search - listary-reimpl".to_string() } else { format!("{q} - Search - listary-reimpl") };
-        let t = WStr::new(&t);
+        if *self.title.borrow() == t {
+            return;
+        }
+        let w = WStr::new(&t);
+        *self.title.borrow_mut() = t;
         // SAFETY: our own window.
         unsafe {
-            let _ = SetWindowTextW(self.hwnd, t.pcwstr());
+            let _ = SetWindowTextW(self.hwnd, w.pcwstr());
         }
     }
 
@@ -870,7 +917,7 @@ impl SearchWindow {
             SortKey::Path => " · sorted by folder",
             SortKey::Modified => " · sorted by date",
         };
-        if self.generation.get() != self.shown_generation.get() {
+        if self.generation.get() != self.shown_generation.get() && !self.refreshing.get() {
             return format!("Searching…   ·   {index}");
         }
         if q.is_blank() {
@@ -1038,9 +1085,11 @@ impl SearchWindow {
     // ------------------------------------------------------------ preview
 
     fn schedule_preview(&self) {
-        // SAFETY: timer on our own window.
+        // SAFETY: timers on our own window.
         unsafe {
             let _ = SetTimer(self.hwnd, TIMER_PREVIEW, 90, None);
+            // Read the row's context menu once the selection rests.
+            let _ = SetTimer(self.hwnd, TIMER_MENU, 400, None);
         }
     }
 
@@ -1223,6 +1272,48 @@ impl SearchWindow {
         }
     }
 
+    /// Ask `shellmenu` for the context menu of `path` (unless already there).
+    fn request_menu(&self, path: &str) {
+        if *self.menu_path.borrow() == path {
+            return;
+        }
+        let seq = crate::shellmenu::next_seq();
+        self.menu_seq.set(seq);
+        *self.menu_path.borrow_mut() = path.to_string();
+        *self.menu_entries.borrow_mut() = None;
+        crate::shellmenu::load(seq, path, self.hwnd, WM_SW_SHELLMENU);
+    }
+
+    fn prefetch_menu(&self) {
+        // SAFETY: one-shot timer on our own window.
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_MENU);
+        }
+        if let Some(row) = self.selected_index().and_then(|i| self.row(i)).filter(|r| !r.path.is_empty()) {
+            self.request_menu(&row.path);
+        }
+    }
+
+    fn take_menu(&self, seq: u64) {
+        if seq != self.menu_seq.get() {
+            return;
+        }
+        if let Some(entries) = crate::shellmenu::take(seq) {
+            *self.menu_entries.borrow_mut() = Some(entries);
+            if let Some(pt) = self.menu_wait.take() {
+                // SAFETY: restore the normal cursor.
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                }
+                self.show_menu(pt);
+            }
+        }
+    }
+
+    /// Right click / Apps key: our actions first, then the Explorer menu
+    /// (the reference's search-window menu). The Explorer part is read on
+    /// the shell-menu thread; when it is not ready yet the menu opens as
+    /// soon as it is.
     fn context_menu(&self, screen: Option<POINT>) {
         let Some(i) = self.selected_index() else { return };
         let Some(row) = self.row(i).filter(|r| !r.path.is_empty()) else { return };
@@ -1236,7 +1327,75 @@ impl SearchWindow {
                 pt
             }
         });
-        actions::context_menu(self.hwnd, &row.path, pt);
+        self.request_menu(&row.path);
+        if self.menu_entries.borrow().is_some() {
+            self.show_menu(pt);
+        } else {
+            self.menu_wait.set(Some(pt));
+            // SAFETY: busy-but-responsive cursor while the menu is read.
+            unsafe {
+                let _ = SetCursor(LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default());
+            }
+        }
+    }
+
+    fn show_menu(&self, pt: POINT) {
+        let path = self.menu_path.borrow().clone();
+        let entries = self.menu_entries.borrow().clone().unwrap_or_default();
+        let is_dir = std::path::Path::new(&path).is_dir();
+        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        let target = crate::items::Item::path_item(if is_dir { crate::items::Kind::Folder } else { crate::items::Kind::File }, &name, &path);
+        let ours: Vec<crate::items::Item> = {
+            let settings = self.backend.app.settings.read().unwrap();
+            crate::items::action_items(&target, &settings, Some(&[]), "")
+        };
+        const SHELL_ID: usize = 1000;
+        // SAFETY: menus created, tracked and destroyed here.
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (k, a) in ours.iter().enumerate() {
+                let w = WStr::new(&a.title);
+                let _ = AppendMenuW(menu, MF_STRING, k + 1, w.pcwstr());
+            }
+            if !entries.is_empty() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
+            // Rebuild submenus from "Parent › Child" titles.
+            let mut subs: Vec<(String, HMENU)> = Vec::new();
+            for (k, (title, _)) in entries.iter().enumerate() {
+                let parts: Vec<&str> = title.split(" \u{203A} ").collect();
+                let mut parent = menu;
+                let mut prefix = String::new();
+                for part in &parts[..parts.len() - 1] {
+                    prefix.push_str(part);
+                    prefix.push('\u{1F}');
+                    parent = match subs.iter().find(|(p, _)| *p == prefix) {
+                        Some((_, h)) => *h,
+                        None => {
+                            let Ok(sub) = CreatePopupMenu() else { break };
+                            let w = WStr::new(part);
+                            let _ = AppendMenuW(parent, MF_POPUP, sub.0 as usize, w.pcwstr());
+                            subs.push((prefix.clone(), sub));
+                            sub
+                        }
+                    };
+                }
+                let w = WStr::new(parts[parts.len() - 1]);
+                let _ = AppendMenuW(parent, MF_STRING, SHELL_ID + k, w.pcwstr());
+            }
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, self.hwnd, None).0 as usize;
+            let _ = DestroyMenu(menu); // also destroys the submenus
+            cmd
+        };
+        if (1..=ours.len()).contains(&cmd) {
+            if let Some(id) = ours[cmd - 1].builtin.as_deref().and_then(crate::items::ActionId::decode) {
+                crate::app::run_action(self.hwnd, &target, id, 0, &self.backend.app);
+            }
+        } else if cmd >= SHELL_ID {
+            if let Some((_, shell_cmd)) = entries.get(cmd - SHELL_ID) {
+                crate::shellmenu::invoke(self.menu_seq.get(), *shell_cmd, self.hwnd);
+            }
+        }
     }
 
     fn sort_by_column(&self, col: i32) {
@@ -1387,12 +1546,16 @@ impl SearchWindow {
 
     fn paint(&self) {
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: paired with EndPaint below; GDI drawing into the paint DC.
+        // SAFETY: paired with EndPaint below; GDI drawing into a back buffer
+        // (children are clipped out: WS_CLIPCHILDREN), then one blit.
         unsafe {
-            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let screen = BeginPaint(self.hwnd, &mut ps);
+            let rc = self.client();
+            let hdc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, rc.right.max(1), rc.bottom.max(1));
+            let old_bmp = SelectObject(hdc, bmp);
             let p = self.palette.get();
             let g = self.gdi.borrow();
-            let rc = self.client();
             FillRect(hdc, &rc, g.bg);
             // Query box.
             let ir = self.input_rect();
@@ -1410,6 +1573,11 @@ impl SearchWindow {
             let mut sr = self.status_rect();
             let mut t: Vec<u16> = self.status_text().encode_utf16().collect();
             DrawTextW(hdc, &mut t, &mut sr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            let u = ps.rcPaint;
+            let _ = BitBlt(screen, u.left, u.top, u.right - u.left, u.bottom - u.top, hdc, u.left, u.top, SRCCOPY);
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(hdc);
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
@@ -1876,6 +2044,7 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_TIMER => {
             match wparam.0 {
                 TIMER_PREVIEW => s.load_preview(),
+                TIMER_MENU => s.prefetch_menu(),
                 TIMER_LIVE => s.live_tick(),
                 TIMER_REPAINT => {
                     // SAFETY: one-shot timer; repaint the list.
@@ -1898,6 +2067,10 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         }
         WM_SW_PREVIEW => {
             s.take_preview(wparam.0 as u64);
+            Some(LRESULT(0))
+        }
+        WM_SW_SHELLMENU => {
+            s.take_menu(wparam.0 as u64);
             Some(LRESULT(0))
         }
         WM_SW_KEY => {

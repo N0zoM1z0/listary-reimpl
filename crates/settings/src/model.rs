@@ -22,7 +22,44 @@ pub struct Settings {
     pub integrations: Vec<FileManagerIntegration>,
     /// Built-in adapters for file apps without a command line (UI Automation / dialog controls).
     pub file_apps: FileAppSettings,
+    /// User actions offered for a file or folder (→ in the launcher, right
+    /// click in the search window), after the built-in ones.
+    pub actions: Vec<ActionCommand>,
     pub search_window: SearchWindowSettings,
+}
+
+/// A user action run on the selected path: `path` is the program,
+/// `parameters` may use `{action_path}` (the file or folder) and
+/// `{action_folder}` (its folder).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionCommand {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    #[serde(default)]
+    pub parameters: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub run_as_admin: bool,
+}
+
+/// The reference's default user action (same id, so imports line up).
+pub fn default_actions() -> Vec<ActionCommand> {
+    vec![ActionCommand {
+        id: "afc47971-acaa-4731-bd26-0cd85109bee0".into(),
+        title: "Edit with VS Code".into(),
+        path: "code".into(),
+        parameters: "\"{action_path}\"".into(),
+        enabled: true,
+        run_as_admin: false,
+    }]
+}
+
+/// Expand `{action_path}` / `{action_folder}` in an action's parameters.
+pub fn expand_action(parameters: &str, path: &str) -> String {
+    let folder = path.trim_end_matches('\\').rsplit_once(['\\', '/']).map_or("", |(d, _)| d);
+    parameters.replace("{action_path}", path).replace("{action_folder}", folder)
 }
 
 /// Built-in file-app adapters (the reference's `FileAppPlugins`), each can be turned off.
@@ -239,6 +276,9 @@ pub struct QuickSwitchSettings {
     pub auto_switch: bool,
     /// Type in Explorer / file dialogs to search.
     pub type_to_search: bool,
+    /// A search bar with favorites / history under every file dialog
+    /// (the reference's file-dialog search bar).
+    pub dialog_bar: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +357,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             integrations: default_integrations(),
             file_apps: FileAppSettings::default(),
+            actions: default_actions(),
             search_window: SearchWindowSettings::default(),
         }
     }
@@ -361,7 +402,7 @@ impl Default for IndexSettings {
 
 impl Default for QuickSwitchSettings {
     fn default() -> Self {
-        QuickSwitchSettings { enabled: true, auto_switch: true, type_to_search: true }
+        QuickSwitchSettings { enabled: true, auto_switch: true, type_to_search: true, dialog_bar: true }
     }
 }
 
@@ -499,6 +540,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_placeholders() {
+        assert_eq!(expand_action("\"{action_path}\" -g", r"C:\a b\c.txt"), r#""C:\a b\c.txt" -g"#);
+        assert_eq!(expand_action("{action_folder}", r"C:\a b\c.txt"), r"C:\a b");
+        assert_eq!(expand_action("{action_folder}", r"D:\x\"), "D:");
+        assert_eq!(Settings::default().actions[0].path, "code");
+    }
 
     #[test]
     fn integration_templates() {

@@ -262,9 +262,20 @@ pub fn open_folders() -> Vec<OpenFolder> {
     ordered
 }
 
-/// Folder shown by an Explorer window.
+/// Folder shown by an Explorer window (one COM lookup, no window walk).
 pub fn explorer_folder_of(hwnd: HWND) -> Option<String> {
-    open_folders().into_iter().find(|f| f.hwnd == hwnd).map(|f| f.path)
+    let sw = shell_windows()?;
+    // SAFETY: COM calls on valid interfaces.
+    unsafe {
+        for i in 0..sw.Count().unwrap_or(0) {
+            let Ok(disp) = sw.Item(&VARIANT::from(i)) else { continue };
+            let Ok(wb) = disp.cast::<IWebBrowser2>() else { continue };
+            if wb.HWND().map(|h| h.0 as *mut core::ffi::c_void) == Ok(hwnd.0) {
+                return file_url_to_path(&wb.LocationURL().unwrap_or_default().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Navigate an Explorer window to `path`.

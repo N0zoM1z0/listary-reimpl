@@ -138,7 +138,7 @@ fn run_case(dir: &std::path::Path, case: &Case, target: &str) -> (bool, String) 
                 notes.push("navigated".into());
                 if case.extra.is_empty() && matches!(case.app, FileApp::WinRarExtract | FileApp::Explzh) {
                     let want = format!("displayed:{target}");
-                    wait_for(Duration::from_secs(3), || (title(hwnd) == want).then_some(())).ok_or("\"Display\" not pressed")?;
+                    wait_for(Duration::from_secs(3), || (title(hwnd) == want).then_some(())).ok_or_else(|| format!("\"Display\" not pressed (title {:?})", title(hwnd)))?;
                     notes.push("\"Display\" pressed".into());
                 }
             }
@@ -163,6 +163,9 @@ pub fn run(dir: &str, only: Option<&str>) -> bool {
         ok &= pass;
         log(&format!("selftest-fileapps: {line}"));
         println!("{line}");
+    }
+    if !ok && crate::selftest::another_instance_running() {
+        println!("note: a running listary-reimpl auto-switches new dialogs too (Quick Switch); exit it for a clean run");
     }
     println!("{}", if ok { "all file-app adapters passed" } else { "file-app adapter self-test FAILED" });
     ok

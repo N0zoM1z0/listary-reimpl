@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 pub struct History {
     pub paths: Vec<PathUse>,
     pub picks: Vec<Pick>,
+    /// Files picked in another program's file dialog, per program (the
+    /// reference's file-dialog history: an upload dialog in a browser
+    /// offers the files last uploaded from that browser).
+    pub dialog_files: Vec<DialogFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogFile {
+    /// Executable file name of the program, lower case (`chrome.exe`).
+    pub app: String,
+    pub path: String,
+    pub last: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +42,7 @@ pub struct Pick {
 
 const MAX_PATHS: usize = 2000;
 const MAX_PICKS: usize = 2000;
+const MAX_DIALOG_FILES: usize = 500;
 const DAY: u64 = 86_400;
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -85,6 +98,26 @@ impl History {
             .unwrap_or(0)
     }
 
+    /// A file was picked in `app`'s file dialog.
+    pub fn record_dialog_file(&mut self, app: &str, path: &str, now: u64) {
+        let app = app.to_lowercase();
+        self.dialog_files.retain(|d| !(d.app == app && same_path(&d.path, path)));
+        self.dialog_files.push(DialogFile { app, path: path.to_string(), last: now });
+        if self.dialog_files.len() > MAX_DIALOG_FILES {
+            self.dialog_files.sort_by(|a, b| b.last.cmp(&a.last));
+            self.dialog_files.truncate(MAX_DIALOG_FILES);
+        }
+    }
+
+    /// Files last picked in `app`'s dialogs, newest first.
+    pub fn dialog_files_of(&self, app: &str, n: usize) -> Vec<&DialogFile> {
+        let app = app.to_lowercase();
+        let mut v: Vec<&DialogFile> = self.dialog_files.iter().filter(|d| d.app == app).collect();
+        v.sort_by(|a, b| b.last.cmp(&a.last));
+        v.truncate(n);
+        v
+    }
+
     /// Most recently used folders, newest first.
     pub fn recent_folders(&self, n: usize) -> Vec<&PathUse> {
         let mut v: Vec<&PathUse> = self.paths.iter().filter(|p| p.is_folder).collect();
@@ -108,6 +141,17 @@ fn frecency(count: u32, last: u64, now: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dialog_files_per_app() {
+        let mut h = super::History::default();
+        h.record_dialog_file("Chrome.exe", r"C:\a.png", 10);
+        h.record_dialog_file("chrome.exe", r"C:\b.png", 20);
+        h.record_dialog_file("notepad.exe", r"C:\c.txt", 30);
+        h.record_dialog_file("chrome.exe", r"C:\A.png", 40);
+        let v: Vec<&str> = h.dialog_files_of("CHROME.EXE", 10).iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(v, [r"C:\A.png", r"C:\b.png"]);
+    }
+
     use super::*;
 
     #[test]

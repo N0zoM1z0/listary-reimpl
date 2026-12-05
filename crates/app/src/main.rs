@@ -8,6 +8,7 @@
 //! listary-reimpl.exe --screenshot-search out.png --query "text" [--dark] [--index snapshot] [--sort name|path|date]
 //! listary-reimpl.exe --selftest-quickswitch <folder>   (exit code 0 = pass)
 //! listary-reimpl.exe --selftest-fileapps <fixture dir>  (exit code 0 = pass)
+//! listary-reimpl.exe --selftest-dialog                   (exit code 0 = pass)
 //! ```
 
 #[cfg(any(windows, test))]
@@ -21,6 +22,8 @@ mod portable;
 mod actions;
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod dialogbar;
 #[cfg(windows)]
 mod fileapps;
 #[cfg(windows)]
@@ -42,7 +45,11 @@ mod searchwin;
 #[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
+mod selftest_dialog;
+#[cfg(windows)]
 mod selftest_fileapps;
+#[cfg(windows)]
+mod shellmenu;
 #[cfg(windows)]
 mod shellwin;
 #[cfg(windows)]

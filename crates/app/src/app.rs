@@ -5,7 +5,7 @@
 use crate::hotkey::{self, WM_APP_QUICK_SWITCH, WM_APP_SHOW, WM_APP_TYPE_TO_SEARCH};
 use crate::icons::Icons;
 use crate::indexer::IndexService;
-use crate::items::{self, Item, Kind};
+use crate::items::{self, ActionId, Item, Kind};
 use crate::render::{self, DARK, Fonts, Frame, LIGHT, Layout, Palette};
 use crate::shellwin;
 use crate::util::{WStr, from_wide, log, post, wide};
@@ -36,9 +36,13 @@ pub const WM_APP_KEY: u32 = WM_APP + 11;
 pub const WM_APP_TRAY: u32 = WM_APP + 12;
 pub const WM_APP_DIALOG: u32 = WM_APP + 13;
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 14;
+const WM_APP_SHELLMENU: u32 = WM_APP + 16;
+const WM_APP_ICONS: u32 = WM_APP + 17;
+const WM_APP_WARM: u32 = WM_APP + 18;
 const HOTKEY_LAUNCHER: i32 = 1;
 const HOTKEY_FILE_SEARCH: i32 = 2;
 const TIMER_STATUS: usize = 1;
+const TIMER_WARM_SHELL: usize = 2;
 const EDIT_ID: usize = 100;
 const CLASS: PCWSTR = w!("ListaryReimplLauncher");
 
@@ -96,7 +100,10 @@ fn worker(shared: Arc<Shared>, rx: Receiver<Request>, hwnd: isize) {
                 now: crate::portable::now(),
                 index_generation: shared.index.generation.load(Ordering::SeqCst),
             };
-            items::run(&req.query, &ctx, &shared.cancel, &mut cache)
+            let t = std::time::Instant::now();
+            let r = items::run(&req.query, &ctx, &shared.cancel, &mut cache);
+            crate::util::trace("search", t);
+            r
         };
         if req.generation == shared.latest.load(Ordering::SeqCst) {
             *shared.results.lock().unwrap() = Some((req.generation, results));
@@ -139,10 +146,53 @@ pub struct App {
     hidden: bool,
     /// Windows 11 rounds (and frames) the window for us.
     rounded: bool,
+    /// Action mode (→ on a file or folder), the reference's "Action" search mode.
+    actions: Option<ActionMode>,
+    /// Duration of the last frame (µs), for the checks.
+    last_paint_us: u64,
+    /// Shell context-menu handlers were loaded ahead of the first →.
+    shell_warmed: bool,
+}
+
+/// The launcher while it lists actions for one item.
+struct ActionMode {
+    target: Item,
+    /// Context-menu request sent to `shellmenu`.
+    seq: u64,
+    /// `None` until the context menu has been read.
+    shell: Option<Vec<(String, u32)>>,
+    /// The result list to return to.
+    saved_query: String,
+    saved_items: Vec<Item>,
+    saved_total: usize,
+    saved_selected: usize,
+    saved_scroll: usize,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static MAIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The launcher window (owner of menus, target of app messages).
+pub fn main_window() -> HWND {
+    HWND(MAIN.with(|m| m.get()) as *mut _)
+}
+
+/// `hwnd` belongs to this process (launcher, search window, menus, bar).
+pub fn owns_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: plain queries.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
+}
+
+/// The dialog search bar's search field: the launcher, bound to `dialog`
+/// (folder results move the dialog, file results are put into it).
+pub fn show_for_dialog(dialog: HWND) {
+    with_app(|a| a.show(dialog, Some("")));
 }
 
 /// Run `f` with the app state unless it is already borrowed (re-entrant
@@ -214,7 +264,7 @@ impl App {
     fn relayout(&mut self) {
         let scale = self.scale();
         if (scale - self.lay.scale).abs() > 0.01 {
-            self.lay = Layout::new(scale);
+            self.lay = Layout::new(scale).with_compact_rows(self.actions.is_some());
             if let Ok(f) = Fonts::new(scale) {
                 self.fonts = f;
             }
@@ -222,18 +272,23 @@ impl App {
         }
         let h = self.lay.height(self.visible_rows()) as i32;
         let w = self.lay.width as i32;
+        let t = std::time::Instant::now();
         // SAFETY: resizing our own windows.
         unsafe {
             // WM_SIZE arrives while the app state is borrowed (with_app
             // fails there), so the render target is resized right here.
             let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            crate::util::trace("relayout: window resized", t);
             // The edit control sits after the search glyph, centred in the query area.
             let fh = (self.lay.input_font_px() * 1.4) as i32;
-            let x = self.lay.input_text_left() as i32;
+            let chip = self.actions.as_ref().map_or(0.0, |m| render::chip_width(&self.fonts, &m.target.title, self.lay.scale) + 10.0 * self.lay.scale);
+            let x = (self.lay.input_text_left() + chip) as i32;
             let y = ((self.lay.input_h - fh as f32) / 2.0) as i32;
             let _ = MoveWindow(self.edit, x, y, w - x - (16.0 * self.lay.scale) as i32, fh, true);
+            crate::util::trace("relayout: edit moved", t);
         }
         self.resize_target();
+        crate::util::trace("relayout: target resized", t);
     }
 
     fn make_edit_font(&mut self) {
@@ -281,6 +336,10 @@ impl App {
     }
 
     fn request(&mut self) {
+        if self.actions.is_some() {
+            self.filter_actions();
+            return;
+        }
         let q = self.query_text();
         self.generation += 1;
         self.shared.latest.store(self.generation, Ordering::SeqCst);
@@ -294,13 +353,17 @@ impl App {
         if g != generation || g != self.generation {
             return;
         }
+        let t = std::time::Instant::now();
         self.items = r.items;
         self.total_files = r.total_files;
         self.shown = g;
+        let rows = self.visible_rows();
+        self.icons.prefetch(&self.items[..rows.min(self.items.len())]);
         self.selected = 0;
         self.scroll = 0;
         self.relayout();
         self.invalidate();
+        crate::util::trace("results applied", t);
     }
 
     fn invalidate(&self) {
@@ -312,6 +375,10 @@ impl App {
 
     /// (left, right) footer text: status or match count, key hints.
     fn footer(&self) -> (String, String) {
+        if let Some(m) = &self.actions {
+            let loading = if m.shell.is_none() { "   ·   reading the context menu…" } else { "" };
+            return (format!("Actions{loading}"), "\u{2191}\u{2193} Select     Enter Run     \u{2190} Back".into());
+        }
         let left = if self.last_query.trim().is_empty() {
             self.shared.index.status()
         } else {
@@ -321,15 +388,35 @@ impl App {
     }
 
     fn paint(&mut self) {
+        let t0 = std::time::Instant::now();
         let mut ps = PAINTSTRUCT::default();
         // SAFETY: paired with EndPaint below.
         unsafe { BeginPaint(self.hwnd, &mut ps) };
+        if let Err(e) = self.render() {
+            if e.code() == D2DERR_RECREATE_TARGET {
+                self.target = None; // device lost: recreate next time
+            }
+        }
+        self.last_paint_us = t0.elapsed().as_micros() as u64;
+        crate::util::trace("paint", t0);
+        // SAFETY: paired with BeginPaint.
+        unsafe {
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    /// Draw one frame (creating the render target on first use).
+    fn render(&mut self) -> windows::core::Result<()> {
         if self.target.is_none() {
             let mut rc = RECT::default();
             // SAFETY: plain query and resource creation for our window.
             unsafe {
                 let _ = GetClientRect(self.hwnd, &mut rc);
+                // Software rendering: a small window draws in a few ms on the
+                // CPU, and no Direct3D device (tens of MB) is created.
+                let software = std::env::var_os("LR_D2D_HARDWARE").is_none();
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: if software { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT },
                     pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                     dpiX: 96.0,
                     dpiY: 96.0,
@@ -337,41 +424,60 @@ impl App {
                 };
                 let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd: self.hwnd,
-                    pixelSize: D2D_SIZE_U { width: (rc.right - rc.left) as u32, height: (rc.bottom - rc.top) as u32 },
+                    pixelSize: D2D_SIZE_U { width: (rc.right - rc.left).max(1) as u32, height: (rc.bottom - rc.top).max(1) as u32 },
                     presentOptions: D2D1_PRESENT_OPTIONS_NONE,
                 };
-                self.target = self.factory.CreateHwndRenderTarget(&props, &hprops).ok();
+                self.target = Some(self.factory.CreateHwndRenderTarget(&props, &hprops)?);
             }
         }
         self.resize_target();
-        if let Some(rt) = self.target.clone() {
-            let footer = self.footer();
-            let frame = Frame {
-                items: &self.items,
-                selected: self.selected,
-                scroll: self.scroll,
-                visible_rows: self.visible_rows(),
-                hover: self.hover,
-                footer: (&footer.0, &footer.1),
-                query: None,
-                palette: self.palette,
-                border: !self.rounded,
-            };
-            let base: ID2D1RenderTarget = rt.cast().expect("hwnd render target is a render target");
-            // SAFETY: Begin/EndDraw pair on our render target.
-            let r = unsafe {
-                base.BeginDraw();
-                let _ = render::draw(&base, &self.fonts, &self.lay, &frame, &mut self.icons);
-                base.EndDraw(None, None)
-            };
-            if r.is_err() {
-                self.target = None; // device lost: recreate next time
-            }
-        }
-        // SAFETY: paired with BeginPaint.
+        let Some(rt) = self.target.clone() else { return Ok(()) };
+        let footer = self.footer();
+        let frame = Frame {
+            items: &self.items,
+            selected: self.selected,
+            scroll: self.scroll,
+            visible_rows: self.visible_rows(),
+            hover: self.hover,
+            footer: (&footer.0, &footer.1),
+            query: None,
+            palette: self.palette,
+            border: !self.rounded,
+            chip: self.actions.as_ref().map(|m| m.target.title.as_str()),
+        };
+        let base: ID2D1RenderTarget = rt.cast()?;
+        // SAFETY: Begin/EndDraw pair on our render target.
         unsafe {
-            let _ = EndPaint(self.hwnd, &ps);
+            base.BeginDraw();
+            let _ = render::draw(&base, &self.fonts, &self.lay, &frame, &mut self.icons);
+            base.EndDraw(None, None)
         }
+    }
+
+    /// Pay first-use costs before the user waits for them: the Direct2D
+    /// device, fonts and symbol font (one frame into the hidden window) and
+    /// the icons of common folders / files.
+    fn warm_shell(&mut self) {
+        // SAFETY: one-shot timer on our own window.
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_WARM_SHELL);
+        }
+        if std::mem::replace(&mut self.shell_warmed, true) {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let file = exe.to_string_lossy().into_owned();
+            let folder = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::shellmenu::warm(&[file, folder]);
+        }
+    }
+
+    fn warm_up(&mut self) {
+        let t0 = std::time::Instant::now();
+        let _ = self.render();
+        let sample = [Item::path_item(Kind::Folder, "x", r"C:\Windows"), Item::path_item(Kind::File, "x.txt", r"C:\x.txt")];
+        self.icons.prefetch(&sample);
+        log(&format!("warm-up {:.0?}", t0.elapsed()));
     }
 
     /// Match the render target to the client area (no-op when it already does).
@@ -394,14 +500,109 @@ impl App {
             return;
         }
         let n = self.items.len() as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, n - 1) as usize;
+        let mut i = (self.selected as isize + delta).clamp(0, n - 1);
+        // Step over group titles, in the direction of travel (or back).
+        let step = if delta < 0 { -1 } else { 1 };
+        while !self.items[i as usize].selectable() {
+            let next = i + step;
+            if next < 0 || next >= n {
+                break;
+            }
+            i = next;
+        }
+        if !self.items[i as usize].selectable() {
+            return;
+        }
+        self.selected = i as usize;
         let rows = self.visible_rows();
         if self.selected < self.scroll {
             self.scroll = self.selected;
+            // Keep a group title above the first row of its group visible.
+            if self.scroll > 0 && !self.items[self.scroll - 1].selectable() {
+                self.scroll -= 1;
+            }
         } else if self.selected >= self.scroll + rows {
             self.scroll = self.selected + 1 - rows;
         }
         self.invalidate();
+    }
+
+    // ------------------------------------------------------------ action mode
+
+    /// → on a file or folder: list what can be done with it, in place.
+    fn enter_actions(&mut self) {
+        let Some(target) = self.selected_item().filter(Item::is_path) else { return };
+        self.shell_warmed = true; // a real request loads the handlers now
+        let seq = crate::shellmenu::next_seq();
+        crate::shellmenu::load(seq, &target.target, self.hwnd, WM_APP_SHELLMENU);
+        let saved_query = self.query_text();
+        self.actions = Some(ActionMode {
+            target,
+            seq,
+            shell: None,
+            saved_query,
+            saved_items: std::mem::take(&mut self.items),
+            saved_total: self.total_files,
+            saved_selected: self.selected,
+            saved_scroll: self.scroll,
+        });
+        self.lay = self.lay.with_compact_rows(true);
+        self.set_cue("Search actions…");
+        self.set_query(""); // EN_CHANGE re-enters while borrowed: filter explicitly
+        self.filter_actions();
+    }
+
+    fn exit_actions(&mut self) {
+        let Some(m) = self.actions.take() else { return };
+        self.lay = self.lay.with_compact_rows(false);
+        self.items = m.saved_items;
+        self.total_files = m.saved_total;
+        self.selected = m.saved_selected;
+        self.scroll = m.saved_scroll;
+        self.set_cue("Search apps, files, folders, web…");
+        self.set_query(&m.saved_query);
+        self.last_query = m.saved_query;
+        self.relayout();
+        self.invalidate();
+    }
+
+    fn filter_actions(&mut self) {
+        let q = self.query_text();
+        let Some(m) = &self.actions else { return };
+        let items = {
+            let settings = self.shared.settings.read().unwrap();
+            items::action_items(&m.target, &settings, m.shell.as_deref(), &q)
+        };
+        let keep = self.items.get(self.selected).map(|i| i.title.clone());
+        self.items = items;
+        self.selected = keep
+            .and_then(|t| self.items.iter().position(|i| i.selectable() && i.title == t))
+            .or_else(|| self.items.iter().position(Item::selectable))
+            .unwrap_or(0);
+        self.scroll = 0;
+        let rows = self.visible_rows();
+        if self.selected >= rows {
+            self.scroll = self.selected + 1 - rows;
+        }
+        self.relayout();
+        self.invalidate();
+    }
+
+    /// The context menu arrived from `shellmenu`.
+    fn take_shell_menu(&mut self, seq: u64) {
+        let Some(m) = self.actions.as_mut().filter(|m| m.seq == seq) else { return };
+        if let Some(entries) = crate::shellmenu::take(seq) {
+            m.shell = Some(entries);
+            self.filter_actions();
+        }
+    }
+
+    fn set_cue(&self, text: &str) {
+        let cue = wide(text);
+        // SAFETY: plain edit control update.
+        unsafe {
+            SendMessageW(self.edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+        }
     }
 
     fn position_and_show(&mut self, over: HWND) {
@@ -441,13 +642,16 @@ impl App {
     }
 
     pub fn show(&mut self, over: HWND, initial: Option<&str>) {
+        let t = std::time::Instant::now();
         self.context = over;
         let fg = if over.0.is_null() { shellwin::foreground() } else { over };
         self.context_folder = shellwin::current_folder(fg);
+        crate::util::trace("show: current folder", t);
         if self.context.0.is_null() && shellwin::classify(fg).is_navigable() {
             self.context = fg;
         }
         self.apply_theme();
+        crate::util::trace("show: theme", t);
         match initial {
             Some(t) => self.set_query(t),
             None => {
@@ -458,13 +662,26 @@ impl App {
             }
         }
         self.request();
+        crate::util::trace("show: request", t);
         self.position_and_show(over);
+        crate::util::trace("show: positioned", t);
+        if !self.shell_warmed {
+            // Load the shell's context-menu handlers once the launcher is in
+            // use (not at start-up: unused, they would only cost memory), a
+            // little after it opened so they do not compete with the first
+            // search.
+            // SAFETY: timer on our own window.
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_WARM_SHELL, 2000, None);
+            }
+        }
     }
 
     pub fn hide(&mut self) {
         if !self.visible {
             return;
         }
+        self.exit_actions();
         // SAFETY: hiding our own window.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -498,7 +715,11 @@ impl App {
                     h.record_open(&parent.to_string_lossy(), true, now);
                 }
             }
-            let _ = self.shared.store.save_history(&h);
+            let snapshot = h.clone();
+            let store = self.shared.store.clone();
+            actions::in_background(move || {
+                let _ = store.save_history(&snapshot);
+            });
         }
     }
 }
@@ -526,26 +747,24 @@ enum Exec {
     Open,
     Reveal,
     Admin,
-    Menu(POINT),
     CopyPath,
 }
 
-/// Execute `item` (outside of any app borrow: may run modal UI).
+/// Execute `item` (outside of any app borrow: may run modal UI). Programs
+/// start on the launch thread, so the UI never waits for the shell.
 fn execute(hwnd: HWND, item: &Item, how: Exec, context: HWND) {
+    let h = hwnd.0 as isize;
     match how {
-        Exec::Menu(pt) => {
-            if item.is_path() {
-                actions::context_menu(hwnd, &item.target, pt);
-            }
-            return;
-        }
         Exec::CopyPath => {
             actions::copy_to_clipboard(hwnd, &item.target);
             return;
         }
         Exec::Reveal => {
             if item.is_path() {
-                actions::reveal(&item.target);
+                let p = item.target.clone();
+                actions::in_background(move || {
+                    actions::reveal(&p);
+                });
             }
             return;
         }
@@ -556,15 +775,58 @@ fn execute(hwnd: HWND, item: &Item, how: Exec, context: HWND) {
         builtin(hwnd, b, &item.args, context);
         return;
     }
-    // Folders open *in* the window we were summoned over.
-    let is_folder = matches!(item.kind, Kind::Folder | Kind::Favorite | Kind::Recent);
-    if !context.0.is_null() && is_folder && shellwin::navigate(context, &item.target) {
+    // Folders open *in* the window we were summoned over; files picked
+    // over a file dialog go into it (an upload dialog uploads them).
+    let dialog = !context.0.is_null() && shellwin::classify(context).is_dialog();
+    if !context.0.is_null() && item.is_folder() && shellwin::navigate(context, &item.target) {
+        if dialog {
+            if let Some(shared) = with_app(|a| a.shared.clone()) {
+                crate::dialogbar::record(&shared, context, &item.target, true);
+            }
+        }
         return;
     }
-    if !context.0.is_null() && item.kind == Kind::File && shellwin::classify(context).is_dialog() && shellwin::choose_file(context, &item.target) {
+    if dialog && item.kind == Kind::File && shellwin::choose_file(context, &item.target) {
+        if let Some(shared) = with_app(|a| a.shared.clone()) {
+            crate::dialogbar::record(&shared, context, &item.target, false);
+        }
         return;
     }
-    actions::open(hwnd, &item.target, &item.args, admin);
+    let (target, args) = (item.target.clone(), item.args.clone());
+    actions::in_background(move || {
+        actions::open(HWND(h as *mut _), &target, &args, admin);
+    });
+}
+
+/// Run an action-mode entry on `target`.
+pub(crate) fn run_action(hwnd: HWND, target: &Item, id: ActionId, seq: u64, shared: &Arc<Shared>) {
+    let path = target.target.clone();
+    let h = hwnd.0 as isize;
+    match id {
+        ActionId::OpenFolder => actions::in_background(move || {
+            actions::reveal(&path);
+        }),
+        ActionId::Copy | ActionId::Cut => {
+            actions::copy_files(hwnd, &[&path], id == ActionId::Cut);
+        }
+        ActionId::CopyPath => {
+            actions::copy_to_clipboard(hwnd, &path);
+        }
+        ActionId::CopyName => {
+            let name = path.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&path).to_string();
+            actions::copy_to_clipboard(hwnd, &name);
+        }
+        ActionId::RunAsAdmin => actions::in_background(move || {
+            actions::open(HWND(h as *mut _), &path, "", true);
+        }),
+        ActionId::Custom(i) => {
+            let Some(a) = shared.settings.read().unwrap().actions.get(i).cloned() else { return };
+            actions::in_background(move || {
+                actions::run_action(HWND(h as *mut _), &a, &path);
+            });
+        }
+        ActionId::Shell(cmd) => crate::shellmenu::invoke(seq, cmd, hwnd),
+    }
 }
 
 fn builtin(hwnd: HWND, action: &str, arg: &str, context: HWND) {
@@ -602,7 +864,10 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     match msg {
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            let nav = [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_RIGHT].iter().any(|k| k.0 == vk);
+            // SAFETY: plain query of our own control.
+            let empty = unsafe { GetWindowTextLengthW(hwnd) } == 0;
+            let nav = [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN, VK_ESCAPE, VK_TAB, VK_RIGHT].iter().any(|k| k.0 == vk)
+                || (empty && (vk == VK_LEFT.0 || vk == VK_BACK.0)); // leave action mode
             if nav || (vk == b'C' as u16 && key_down(VK_CONTROL) && key_down(VK_SHIFT)) {
                 // SAFETY: plain query of our own parent.
                 let parent = unsafe { GetParent(hwnd).unwrap_or_default() };
@@ -713,7 +978,11 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             None
         }
         WM_TIMER => {
-            with_app(|a| a.invalidate());
+            if wparam.0 == TIMER_WARM_SHELL {
+                with_app(|a| a.warm_shell());
+            } else {
+                with_app(|a| a.invalidate());
+            }
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
@@ -733,29 +1002,43 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(LRESULT(0))
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let (x, y) = lparam_point(lparam);
-            let picked = with_app(|a| {
-                let i = a.lay.row_at(y as f32).map(|r| r + a.scroll).filter(|&i| i < a.items.len())?;
+            let (_, y) = lparam_point(lparam);
+            let todo = with_app(|a| -> Option<Todo> {
+                let i = a.lay.row_at(y as f32).map(|r| r + a.scroll).filter(|&i| i < a.items.len() && a.items[i].selectable())?;
                 a.selected = i;
                 a.invalidate();
+                if a.actions.is_some() {
+                    return if msg == WM_LBUTTONUP { a.take_action() } else { None };
+                }
+                if msg == WM_RBUTTONUP {
+                    // Right click: the action list for that row (not the raw shell menu).
+                    a.enter_actions();
+                    return None;
+                }
                 let item = a.items[i].clone();
                 a.remember(&item);
-                Some((item, a.context))
+                let ctx = a.context;
+                a.hide();
+                Some(Todo::Exec(item, Exec::Open, ctx))
             })
             .flatten();
-            if let Some((item, ctx)) = picked {
-                if msg == WM_RBUTTONUP {
-                    let mut pt = POINT { x, y };
-                    // SAFETY: converting our own client coordinates.
-                    unsafe {
-                        let _ = ClientToScreen(hwnd, &mut pt);
-                    }
-                    run_modal(hwnd, || execute(hwnd, &item, Exec::Menu(pt), ctx));
-                } else {
-                    with_app(|a| a.hide());
-                    execute(hwnd, &item, Exec::Open, ctx);
+            finish(hwnd, todo);
+            Some(LRESULT(0))
+        }
+        WM_APP_ICONS => {
+            with_app(|a| {
+                if a.icons.take_loaded() {
+                    a.invalidate();
                 }
-            }
+            });
+            Some(LRESULT(0))
+        }
+        WM_APP_WARM => {
+            with_app(|a| a.warm_up());
+            Some(LRESULT(0))
+        }
+        WM_APP_SHELLMENU => {
+            with_app(|a| a.take_shell_menu(wparam.0 as u64));
             Some(LRESULT(0))
         }
         WM_APP_KEY => {
@@ -856,39 +1139,65 @@ fn run_modal(hwnd: HWND, f: impl FnOnce()) {
     with_app(|a| a.in_modal = false);
 }
 
+/// What a key or click asks for, carried out after the app borrow ends.
+enum Todo {
+    Exec(Item, Exec, HWND),
+    Action(Item, ActionId, u64, Arc<Shared>),
+}
+
+fn finish(hwnd: HWND, todo: Option<Todo>) {
+    match todo {
+        Some(Todo::Exec(item, how, ctx)) => execute(hwnd, &item, how, ctx),
+        Some(Todo::Action(target, id, seq, shared)) => run_action(hwnd, &target, id, seq, &shared),
+        None => {}
+    }
+}
+
+impl App {
+    /// Run the selected entry of the action list (and close the launcher).
+    fn take_action(&mut self) -> Option<Todo> {
+        let m = self.actions.as_ref()?;
+        let id = ActionId::decode(self.items.get(self.selected)?.builtin.as_deref()?)?;
+        let (target, seq) = (m.target.clone(), m.seq);
+        if matches!(id, ActionId::OpenFolder | ActionId::RunAsAdmin) {
+            self.remember(&target);
+        }
+        self.hide();
+        Some(Todo::Action(target, id, seq, self.shared.clone()))
+    }
+}
+
 fn on_key(hwnd: HWND, vk: u16) {
     let shift = key_down(VK_SHIFT);
     let ctrl = key_down(VK_CONTROL);
-    let action = with_app(|a| -> Option<(Item, Exec, HWND)> {
+    let todo = with_app(|a| -> Option<Todo> {
+        let in_actions = a.actions.is_some();
         match VIRTUAL_KEY(vk) {
             VK_UP => a.move_selection(-1),
             VK_DOWN => a.move_selection(1),
             VK_PRIOR => a.move_selection(-(a.visible_rows() as isize)),
             VK_NEXT => a.move_selection(a.visible_rows() as isize),
             VK_ESCAPE => {
-                if a.query_text().is_empty() {
-                    a.hide();
-                } else {
+                if !a.query_text().is_empty() {
                     a.set_query("");
+                    a.request();
+                } else if in_actions {
+                    a.exit_actions();
+                } else {
+                    a.hide();
                 }
             }
-            VK_TAB => {
+            // ← / Backspace on an empty query: back from the action list.
+            VK_LEFT | VK_BACK if in_actions => a.exit_actions(),
+            VK_TAB if !in_actions => {
                 // Complete into the selected folder: `C:\path\` then keep typing.
                 let it = a.selected_item()?;
-                if matches!(it.kind, Kind::Folder | Kind::Favorite | Kind::Recent) {
+                if it.is_folder() {
                     a.set_query(&format!("{}\\", it.target.trim_end_matches('\\')));
                 }
             }
-            VK_RIGHT => {
-                let it = a.selected_item()?;
-                let top = a.lay.list_top() + (a.selected - a.scroll) as f32 * a.lay.row_h;
-                let mut pt = POINT { x: (a.lay.width * 0.6) as i32, y: (top + a.lay.row_h) as i32 };
-                // SAFETY: converting our own client coordinates.
-                unsafe {
-                    let _ = ClientToScreen(a.hwnd, &mut pt);
-                }
-                return Some((it, Exec::Menu(pt), a.context));
-            }
+            VK_RIGHT if !in_actions => a.enter_actions(),
+            VK_RETURN if in_actions => return a.take_action(),
             VK_RETURN => {
                 let it = a.selected_item()?;
                 a.remember(&it);
@@ -901,23 +1210,18 @@ fn on_key(hwnd: HWND, vk: u16) {
                 };
                 let ctx = a.context;
                 a.hide();
-                return Some((it, how, ctx));
+                return Some(Todo::Exec(it, how, ctx));
             }
             _ if vk == b'C' as u16 => {
-                let it = a.selected_item()?;
-                return Some((it, Exec::CopyPath, a.context));
+                let it = a.actions.as_ref().map(|m| m.target.clone()).or_else(|| a.selected_item())?;
+                return Some(Todo::Exec(it, Exec::CopyPath, a.context));
             }
             _ => {}
         }
         None
     })
     .flatten();
-    if let Some((item, how, ctx)) = action {
-        match how {
-            Exec::Menu(_) => run_modal(hwnd, || execute(hwnd, &item, how, ctx)),
-            _ => execute(hwnd, &item, how, ctx),
-        }
-    }
+    finish(hwnd, todo);
 }
 
 impl App {
@@ -925,6 +1229,9 @@ impl App {
         let s = self.shared.settings.read().unwrap().clone();
         shellwin::set_integrations(s.integrations.clone());
         crate::fileapps::configure(&s.file_apps);
+        if !(s.quick_switch.enabled && s.quick_switch.dialog_bar) {
+            crate::dialogbar::detach();
+        }
         hotkey::reconfigure(&hotkey_config(&s));
         register_hotkeys(self.hwnd, &s);
         self.apply_theme();
@@ -971,6 +1278,14 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--screenshot") {
         return crate::screenshot::run(&args, i);
     }
+    if let Some(i) = args.iter().position(|a| a == "--dialog-fixture") {
+        let folder = args.get(i + 1).cloned().unwrap_or_default();
+        std::process::exit(crate::selftest_dialog::fixture(&folder));
+    }
+    if args.iter().any(|a| a == "--selftest-dialog") {
+        let ok = crate::selftest_dialog::run();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if let Some(i) = args.iter().position(|a| a == "--selftest-fileapps") {
         let dir = args.get(i + 1).cloned().unwrap_or_else(|| ".".into());
         let only = args.get(i + 2).filter(|a| !a.starts_with("--")).cloned();
@@ -1012,6 +1327,8 @@ pub fn run() -> windows::core::Result<()> {
     let shared = Arc::new(Shared::new(index, settings.clone(), history, store));
 
     let hwnd = create_launcher(shared.clone(), false)?;
+    post(hwnd, WM_APP_WARM, 0, 0);
+    crate::dialogbar::install(shared.clone())?;
 
     tray::add(hwnd);
     let _hook = hotkey::install(hwnd, &hotkey_config(&settings))?;
@@ -1111,7 +1428,7 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
         lay,
         factory,
         target: None,
-        icons: Icons::new(),
+        icons: Icons::background(hwnd, WM_APP_ICONS),
         edit_font: HFONT::default(),
         edit_brush: HBRUSH::default(),
         palette: LIGHT,
@@ -1124,6 +1441,9 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
         shown: 0,
         hidden,
         rounded,
+        actions: None,
+        last_paint_us: 0,
+        shell_warmed: false,
     };
     app.lay = Layout::new(app.scale());
     app.fonts = Fonts::new(app.lay.scale)?;
@@ -1131,6 +1451,7 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
     app.apply_theme();
     app.relayout();
     APP.with(|a| *a.borrow_mut() = Some(app));
+    MAIN.with(|m| m.set(hwnd.0 as isize));
     Ok(hwnd)
 }
 
@@ -1155,12 +1476,68 @@ fn screenshot_launcher(args: &[String], at: usize) -> windows::core::Result<()> 
     let shared = Arc::new(Shared::new(index, settings, history, scratch));
     let hwnd = create_launcher(shared, true)?;
     let query = arg("--query").unwrap_or_default();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    if args.iter().any(|a| a == "--no-shell-warm") {
+        with_app(|a| a.shell_warmed = true);
+    }
+    // Like a real start: warm up, sit idle for a moment, then the hotkey.
+    post(hwnd, WM_APP_WARM, 0, 0);
+    crate::util::pump_for(std::time::Duration::from_millis(1500));
+    let t0 = std::time::Instant::now();
     with_app(|a| a.show(HWND::default(), Some(&query)));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while with_app(|a| a.shown != a.generation).unwrap_or(false) && std::time::Instant::now() < end {
-        crate::util::pump_for(std::time::Duration::from_millis(50));
+        crate::util::pump_for(std::time::Duration::from_millis(5));
     }
-    crate::util::pump_for(std::time::Duration::from_millis(600));
+    println!("show → results: {:.1} ms", ms(t0));
+    while with_app(|a| a.icons.loading() > 0).unwrap_or(false) && t0.elapsed().as_secs() < 10 {
+        crate::util::pump_for(std::time::Duration::from_millis(5));
+    }
+    println!("show → every icon: {:.1} ms", ms(t0));
+    crate::util::pump_for(std::time::Duration::from_millis(300));
+    if args.iter().any(|a| a == "--actions") {
+        let t1 = std::time::Instant::now();
+        with_app(|a| a.enter_actions());
+        println!("enter action mode (UI thread): {:.1} ms", ms(t1));
+        while with_app(|a| a.actions.as_ref().is_some_and(|m| m.shell.is_none())).unwrap_or(false) && t1.elapsed().as_secs() < 15 {
+            crate::util::pump_for(std::time::Duration::from_millis(5));
+        }
+        let entries = with_app(|a| a.actions.as_ref().and_then(|m| m.shell.clone())).flatten().unwrap_or_default();
+        println!("context menu read in the background: {:.0} ms, {} entries", ms(t1), entries.len());
+        if args.iter().any(|a| a == "--list") {
+            for (title, cmd) in &entries {
+                println!("  {cmd:>5}  {title}");
+            }
+        }
+        if args.iter().any(|a| a == "--twice") {
+            // Second request in the same process (shell extensions already loaded).
+            let t2 = std::time::Instant::now();
+            with_app(|a| {
+                a.exit_actions();
+                a.move_selection(1);
+                a.enter_actions();
+            });
+            while with_app(|a| a.actions.as_ref().is_some_and(|m| m.shell.is_none())).unwrap_or(false) && t2.elapsed().as_secs() < 15 {
+                crate::util::pump_for(std::time::Duration::from_millis(5));
+            }
+            println!("second context menu: {:.0} ms", ms(t2));
+        }
+        if let Some(q) = arg("--action-query") {
+            with_app(|a| {
+                a.set_query(&q);
+                a.filter_actions();
+            });
+        }
+        crate::util::pump_for(std::time::Duration::from_millis(400));
+    }
+    if let Some(us) = with_app(|a| {
+        a.invalidate();
+        a.last_paint_us
+    }) {
+        crate::util::pump_for(std::time::Duration::from_millis(100));
+        let last = with_app(|a| a.last_paint_us).unwrap_or(us);
+        println!("frame: {:.2} ms", last as f64 / 1e3);
+    }
     let r = crate::screenshot::capture_window(hwnd, &out);
     if let Some((rows, size)) = with_app(|a| {
         let mut rc = RECT::default();
@@ -1173,6 +1550,36 @@ fn screenshot_launcher(args: &[String], at: usize) -> windows::core::Result<()> 
         println!("{rows} items, client {}x{} at scale {:.2}", size.0, size.1, size.2);
     }
     r
+}
+
+// ---------------------------------------------------------------- self-test hooks
+
+/// Type `query` into the launcher (self-tests drive it like a user).
+pub(crate) fn test_type(query: &str) {
+    with_app(|a| {
+        a.set_query(query);
+        a.request();
+    });
+}
+
+/// The results on screen, once the last query's are in.
+pub(crate) fn test_results() -> Option<Vec<Item>> {
+    with_app(|a| (a.shown == a.generation).then(|| a.items.clone())).flatten()
+}
+
+/// Select row `index` and press Enter.
+pub(crate) fn test_enter(index: usize) {
+    with_app(|a| a.selected = index);
+    on_key(main_window(), VK_RETURN.0);
+}
+
+/// Start the app parts a self-test needs over `shared`: the (invisible)
+/// launcher, the dialog bar and the foreground hook.
+pub(crate) fn test_start(shared: Arc<Shared>) -> windows::core::Result<HWND> {
+    let hwnd = create_launcher(shared.clone(), true)?;
+    crate::dialogbar::install(shared)?;
+    let _ = quickswitch::install(hwnd); // hook lives for the process
+    Ok(hwnd)
 }
 
 /// Optional: read the installed Listary's pinyin table in place
