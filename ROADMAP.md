@@ -17,7 +17,7 @@ in [docs/feature-inventory.md](docs/feature-inventory.md).
 
 **Gate:** `scripts/oracle-diff.sh` runs end to end — ✔
 
-## P1 — Index ✔ (live-volume gate pending elevation)
+## P1 — Index ✔
 
 - [x] Columnar `FileTable`, folder scanner, snapshots with checksum and pinyin-table fingerprint.
 - [x] Priority rules (folder, attribute, extension, name regex).
@@ -25,8 +25,8 @@ in [docs/feature-inventory.md](docs/feature-inventory.md).
 - [x] `lr-service`: LocalSystem named-pipe broker for read-only volume handles bound to the requesting process.
 - [x] Folder watching (`ReadDirectoryChangesW`) for custom folder indexes.
 
-**Gate:** MFT parsing verified on `mkntfs` images (`crates/ntfs/tests/image.rs`) ✔; 1.05 M entries in 43 MiB ✔.
-Full-volume run (`lr index --ntfs C:`) needs `lr-service install` or an elevated prompt once — not yet run on the development machine.
+**Gate:** MFT parsing verified on `mkntfs` images (`crates/ntfs/tests/image.rs`) ✔; 1.05 M entries in 43 MiB ✔;
+live system volume through `lr-service` (`lr index --ntfs C:`): 597 164 entries from 1 369 600 MFT records in 2.2 s, 29.0 MiB ✔.
 
 ## P2 — Matching and ranking ✔
 
@@ -70,6 +70,6 @@ Full-volume run (`lr index --ntfs C:`) needs `lr-service install` or an elevated
 
 ## Next
 
-- Run the live NTFS gate with `lr-service` installed; measure full-volume build time and memory.
+- Long-running check of the live USN journal tail on the system volume.
 - Check the file-app adapters against the real Files, OneCommander, WPS, WinRAR and Explzh (only stand-ins so far).
 - Embed the engine's exact pinyin readings policy for full fuzzy parity.

@@ -46,6 +46,11 @@ snapshot, query → every match listed and sorted):
 Process with the window open on that index and 597 k results: 79 MB peak
 working set, 51 MB private.
 
+Live system volume (Windows 11, `lr index --ntfs C:` through `lr-service`,
+2026-12-05): 1 369 600 MFT records (0 corrupt) → 597 164 entries in
+2 172 ms; 29.0 MiB in memory; snapshot written in 74 ms. The reference
+keeps ~500 MB of index on disk for the same machine.
+
 ## Targets
 
 | Metric | Target |

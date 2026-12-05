@@ -29,8 +29,9 @@ listary-reimpl keeps everything native and in one process:
 | On-disk index | ~500 MB | < 60 MB |
 | Keystroke → frame (p99) | TBD | < 16 ms |
 
-Measured so far (`docs/performance-baseline.md`): 1.05 M entries take
-**43 MiB** in memory and on disk; while typing, each further keystroke
+Measured so far (`docs/performance-baseline.md`): the system volume of the
+development machine (597 k entries) indexes from the MFT in **2.2 s** into
+**29 MiB**; 1.05 M entries take **43 MiB** in memory and on disk; while typing, each further keystroke
 refines the previous matches in **1.6 ms** (p50) over the whole index.
 Scores match the reference engine exactly in keyword mode and on 33/35 fuzzy
 queries (`scripts/oracle-diff.sh`).

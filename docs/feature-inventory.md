@@ -5,9 +5,9 @@ names the tool or test that checks the behaviour.
 
 | Area | Feature | Status | Verified by |
 | --- | --- | --- | --- |
-| **Index** | NTFS volumes from the MFT | done | `crates/ntfs/tests/image.rs` (mkntfs image); live volumes need `lr-service` or elevation |
-| | Live updates from the USN journal, resume after restart | done | `volume::tests::build_and_apply`; live test pending elevation |
-| | Elevated helper for volume handles | done (`lr-service`, read-only, client-bound) | error paths checked unelevated |
+| **Index** | NTFS volumes from the MFT | done | `crates/ntfs/tests/image.rs` (mkntfs image); live C: through `lr-service`: 597 164 entries in 2.2 s |
+| | Live updates from the USN journal, resume after restart | done | `volume::tests::build_and_apply`; live tail not yet observed over time |
+| | Elevated helper for volume handles | done (`lr-service`, read-only, client-bound) | installed and used for the live C: index |
 | | Folder indexes (non-NTFS, custom folders) + change watching | done | `scan::tests`, app watcher |
 | | Priority rules (folder, attribute, extension, name regex) | done | `priority::tests` |
 | | Snapshot persistence | done | `snapshot::tests` |

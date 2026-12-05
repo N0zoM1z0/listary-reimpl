@@ -120,6 +120,7 @@ lr search index.lrix "query" [--fuzzy]            # one query
 lr bench index.lrix tools/bench/queries.txt [--typing]
 lr import-listary [--save]                        # profile import from the CLI
 listary-reimpl.exe --screenshot out.png --query "text" [--dark]   # offscreen render
+listary-reimpl.exe --screenshot-launcher out.png --query "text" [--dark] [--index snapshot]   # the real window, invisible
 listary-reimpl.exe --screenshot-search out.png --query "text" [--sort name|path|date] [--filter pic] [--days 7] [--dark] [--index snapshot]
 listary-reimpl.exe --selftest-quickswitch <folder>               # Quick Switch check
 scripts/selftest-fileapps.sh                      # file-app adapters against stand-in windows
