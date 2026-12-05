@@ -83,3 +83,22 @@ peak private memory with the 597 k-entry index (same frame times).
 | Keystroke → results (p99, incremental) | < 16 ms |
 | Hotkey → visible window | < 30 ms |
 | Cold start → tray | < 150 ms |
+
+## Search window scrolling (`--perf-search --query sora --filter pic`)
+
+441 results, 28 rows a page, 150 % scale. The list view's own drawing cost
+~1.5 ms a row in GDI (themed row backgrounds, measuring and ellipsis of
+every cell on every paint): a full repaint took 46–53 ms, so dragging the
+scroll bar ran at ~12 frames a second and felt sticky. Rows are now drawn
+through `NM_CUSTOMDRAW` (one fill, one icon, one `ExtTextOutW` a cell;
+texts cut to the column width once and kept):
+
+| | before | after |
+| --- | ---: | ---: |
+| full list paint (`WM_PRINTCLIENT`) | 46–50 ms | 6–12 ms |
+| page step (scroll + draw) p50 | 74–92 ms | 30–35 ms |
+| list paint per page step | 49–59 ms | 12 ms |
+| 1-row step paint | 4.6–5.4 ms | 0.6–1.1 ms |
+
+The window under test is layered (transparent, click-through), which
+adds to the page-step frames; the paint figures are the control's own.

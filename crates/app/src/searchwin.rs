@@ -72,6 +72,34 @@ const COLUMNS: [(&str, &str, bool); 4] = [("FileName", "Name", false), ("Path", 
 /// Extensions whose icon is stored in the file itself.
 const OWN_ICON: [&str; 9] = ["exe", "lnk", "ico", "url", "appref-ms", "msc", "cpl", "scr", "cur"];
 
+// ---------------------------------------------------------------- perf
+
+/// Counters for `--perf-search` (off otherwise: one relaxed load per call).
+mod perf {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    pub static DISPINFO: AtomicU64 = AtomicU64::new(0);
+    pub static DISPINFO_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ROW_MISS: AtomicU64 = AtomicU64::new(0);
+    pub static ROW_NS: AtomicU64 = AtomicU64::new(0);
+    pub static PAINTS: AtomicU64 = AtomicU64::new(0);
+    pub static PAINT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static PAINT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    pub static META: AtomicU64 = AtomicU64::new(0);
+    pub static HINTS: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        ON.load(Relaxed)
+    }
+    pub fn add(c: &AtomicU64, v: u64) {
+        c.fetch_add(v, Relaxed);
+    }
+    pub fn reset() {
+        for c in [&DISPINFO, &DISPINFO_NS, &ROW_MISS, &ROW_NS, &PAINTS, &PAINT_NS, &PAINT_MAX_NS, &META, &HINTS] {
+            c.store(0, Relaxed);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- workers
 
 struct Request {
@@ -284,6 +312,76 @@ fn has_alpha(bm: HBITMAP) -> bool {
 // ---------------------------------------------------------------- state
 
 /// One rendered list row.
+/// A cell text cut to `avail` px (with "…" when it did not fit).
+#[derive(Clone)]
+struct Fit {
+    avail: i32,
+    text: Vec<u16>,
+    width: i32,
+}
+
+/// Cut `text` to `avail` px in the DC's font, ending in "…" when cut.
+fn fit_text(hdc: HDC, text: &[u16], avail: i32) -> Fit {
+    // SAFETY: plain GDI measuring into locals.
+    unsafe {
+        let mut fit = 0i32;
+        let mut size = SIZE::default();
+        let _ = GetTextExtentExPointW(hdc, PCWSTR(text.as_ptr()), text.len() as i32, avail, Some(&mut fit), None, &mut size);
+        if size.cx <= avail {
+            return Fit { avail, text: text.to_vec(), width: size.cx };
+        }
+        let ell = [0x2026u16];
+        let mut ew = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &ell, &mut ew);
+        let mut n = 0i32;
+        let mut cut = SIZE::default();
+        let _ = GetTextExtentExPointW(hdc, PCWSTR(text.as_ptr()), text.len() as i32, (avail - ew.cx).max(0), Some(&mut n), None, &mut cut);
+        let mut out: Vec<u16> = text[..(n.max(0) as usize).min(text.len())].to_vec();
+        // Not half a surrogate pair.
+        if out.last().is_some_and(|&c| (0xD800..0xDC00).contains(&c)) {
+            out.pop();
+        }
+        out.push(0x2026);
+        let mut w = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &out, &mut w);
+        Fit { avail, text: out, width: w.cx }
+    }
+}
+
+/// Cut a folder path in the middle so its last folders stay readable:
+/// `D:\\…\\Picture\\kasuga no sora`; plain end cut when even that does not fit.
+fn fit_path(hdc: HDC, text: &[u16], avail: i32) -> Fit {
+    let full = fit_text(hdc, text, avail);
+    if full.text.last() != Some(&0x2026) {
+        return full;
+    }
+    let sep = b'\\' as u16;
+    // The root ("D:\\" or "\\\\server\\").
+    let head_end = text.iter().position(|&c| c == sep).map_or(0, |i| i + 1);
+    let mut candidates: Vec<usize> = text.iter().enumerate().skip(head_end).filter(|(_, c)| **c == sep).map(|(i, _)| i).collect();
+    candidates.sort_unstable();
+    for start in candidates {
+        let mut t: Vec<u16> = text[..head_end].to_vec();
+        t.push(0x2026);
+        t.extend_from_slice(&text[start..]);
+        let mut size = SIZE::default();
+        // SAFETY: plain GDI measuring.
+        unsafe {
+            let _ = GetTextExtentPoint32W(hdc, &t, &mut size);
+        }
+        if size.cx <= avail {
+            return Fit { avail, text: t, width: size.cx };
+        }
+    }
+    full
+}
+
+/// `a` mixed with `b` (`t` of `a`), 0xRRGGBB.
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |c: u32, s: u32| ((((c >> s) & 0xFF) as f32 * t + (((b >> s) & 0xFF) as f32) * (1.0 - t)).round() as u32) << s;
+    ch(a, 16) | ch(a, 8) | ch(a, 0)
+}
+
 #[derive(Clone)]
 struct Row {
     id: EntryId,
@@ -387,6 +485,10 @@ pub struct SearchWindow {
     index_generation: Cell<u64>,
     elapsed: Cell<f64>,
     rows: RefCell<HashMap<i32, Row>>,
+    /// Cell texts cut to their column's width: (row, column) → fit.
+    fitted: RefCell<HashMap<(i32, i32), Fit>>,
+    /// The system's small icon list (drawn by our row painter).
+    himl: Cell<isize>,
     meta: RefCell<HashMap<EntryId, Meta>>,
     requested: RefCell<HashSet<EntryId>>,
     ext_icons: RefCell<HashMap<String, i32>>,
@@ -572,6 +674,8 @@ impl SearchWindow {
             index_generation: Cell::new(0),
             elapsed: Cell::new(0.0),
             rows: RefCell::new(HashMap::new()),
+            fitted: RefCell::new(HashMap::new()),
+            himl: Cell::new(0),
             meta: RefCell::new(HashMap::new()),
             requested: RefCell::new(HashSet::new()),
             ext_icons: RefCell::new(HashMap::new()),
@@ -646,6 +750,7 @@ impl SearchWindow {
             let mut sfi = SHFILEINFOW::default();
             let himl = SHGetFileInfoW(w!("C:\\"), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
             SendMessageW(self.list, LVM_SETIMAGELIST, WPARAM(LVSIL_SMALL as usize), LPARAM(himl as isize));
+            self.himl.set(himl as isize);
             for (i, (id, title, right)) in COLUMNS.iter().enumerate() {
                 let mut t = wide(title);
                 let col = LVCOLUMNW {
@@ -851,7 +956,7 @@ impl SearchWindow {
         let new_sel = keep_id.and_then(|id| reply.results.ids.iter().position(|&x| x == id));
         let same_count = self.ids.borrow().len() == n;
         *self.ids.borrow_mut() = reply.results.ids;
-        self.rows.borrow_mut().clear();
+        self.clear_rows();
         if refresh {
             // Sizes and icons are per entry: still valid for the entries that stayed.
             if self.meta.borrow().len() > 50_000 {
@@ -983,6 +1088,7 @@ impl SearchWindow {
             return Some(r.clone());
         }
         let id = *self.ids.borrow().get(i as usize)?;
+        let t_row = perf::on().then(Instant::now);
         let row = {
             // A writer (index update) may hold the lock briefly: try again on the next paint.
             let Ok(t) = self.backend.app.index.files.try_read() else {
@@ -1013,12 +1119,110 @@ impl SearchWindow {
                 is_dir,
             }
         };
-        let mut rows = self.rows.borrow_mut();
-        if rows.len() > 4096 {
-            rows.clear();
+        if let Some(t) = t_row {
+            perf::add(&perf::ROW_MISS, 1);
+            perf::add(&perf::ROW_NS, t.elapsed().as_nanos() as u64);
         }
-        rows.insert(i, row.clone());
+        if self.rows.borrow().len() > 4096 {
+            self.clear_rows();
+        }
+        self.rows.borrow_mut().insert(i, row.clone());
         Some(row)
+    }
+
+    fn clear_rows(&self) {
+        self.rows.borrow_mut().clear();
+        self.fitted.borrow_mut().clear();
+    }
+
+    /// Draw row `i` ourselves (`NM_CUSTOMDRAW`): the list view's own
+    /// drawing costs ~1.5 ms a row in GDI (themed backgrounds, measuring
+    /// and ellipsis per cell on every paint), which made dragging the
+    /// scroll bar stick. One fill, one icon and one `ExtTextOutW` per cell,
+    /// with texts cut to the column width once and kept.
+    fn draw_row(&self, hdc: HDC, i: i32) -> bool {
+        let Some(row) = self.row(i) else { return false };
+        let p = self.palette.get();
+        // SAFETY: plain list view queries; GDI drawing on the DC the list
+        // view hands us for this item.
+        unsafe {
+            let mut bounds = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+            if SendMessageW(self.list, LVM_GETITEMRECT, WPARAM(i as usize), LPARAM(&mut bounds as *mut _ as isize)).0 == 0 {
+                return false;
+            }
+            let state = SendMessageW(self.list, LVM_GETITEMSTATE, WPARAM(i as usize), LPARAM(LVIS_SELECTED.0 as isize)).0 as u32;
+            let selected = state & LVIS_SELECTED.0 != 0;
+            let hot = SendMessageW(self.list, LVM_GETHOTITEM, WPARAM(0), LPARAM(0)).0 as i32 == i;
+            let focused = GetFocus() == self.list;
+            let fill = if selected {
+                if focused { p.selected } else { blend(p.selected, p.bg, 0.55) }
+            } else if hot {
+                blend(p.selected, p.bg, 0.45)
+            } else {
+                p.bg
+            };
+            let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(hdc, colorref(fill));
+            let _ = PatBlt(hdc, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, PATCOPY);
+            SelectObject(hdc, old_brush);
+            // Icon.
+            let mut ir = RECT { top: 0, left: LVIR_ICON as i32, ..Default::default() };
+            SendMessageW(self.list, LVM_GETSUBITEMRECT, WPARAM(i as usize), LPARAM(&mut ir as *mut _ as isize));
+            let icon = if row.own_icon { self.meta.borrow().get(&row.id).and_then(|m| m.icon).unwrap_or(row.icon) } else { row.icon };
+            let himl = HIMAGELIST(self.himl.get());
+            let (mut iw, mut ih) = (0, 0);
+            let _ = ImageList_GetIconSize(himl, Some(&mut iw), Some(&mut ih));
+            let _ = ImageList_Draw(himl, icon, hdc, ir.left + (ir.right - ir.left - iw) / 2, ir.top + (ir.bottom - ir.top - ih) / 2, ILD_TRANSPARENT);
+            // Texts.
+            SetBkMode(hdc, TRANSPARENT);
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(hdc, &mut tm);
+            let pad = self.px(6.0);
+            for col in 0..COLUMNS.len() as i32 {
+                let size_text: Vec<u16>;
+                let mut r = RECT { top: col, left: LVIR_LABEL as i32, ..Default::default() };
+                SendMessageW(self.list, LVM_GETSUBITEMRECT, WPARAM(i as usize), LPARAM(&mut r as *mut _ as isize));
+                let avail = r.right - r.left - 2 * pad;
+                if avail <= 0 || r.right < bounds.left || r.left > bounds.right {
+                    continue;
+                }
+                let text: &[u16] = match col {
+                    0 => &row.name,
+                    1 => &row.folder,
+                    2 => &row.modified,
+                    _ => {
+                        size_text = match self.meta.borrow().get(&row.id).and_then(|m| m.size) {
+                            Some(sz) if !row.is_dir => format_size(sz).encode_utf16().collect(),
+                            _ => Vec::new(),
+                        };
+                        &size_text
+                    }
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                // The size changes when it arrives: measured each time (short).
+                let fit = if col == 3 {
+                    fit_text(hdc, text, avail)
+                } else {
+                    let cached = self.fitted.borrow().get(&(i, col)).filter(|f| f.avail == avail).cloned();
+                    match cached {
+                        Some(f) => f,
+                        None => {
+                            let f = if col == 1 { fit_path(hdc, text, avail) } else { fit_text(hdc, text, avail) };
+                            self.fitted.borrow_mut().insert((i, col), f.clone());
+                            f
+                        }
+                    }
+                };
+                SetTextColor(hdc, colorref(if col == 0 || row.path.is_empty() { p.text } else { p.subtext }));
+                let x = if COLUMNS[col as usize].2 { r.right - pad - fit.width } else { r.left + pad };
+                let y = r.top + (r.bottom - r.top - tm.tmHeight) / 2;
+                let clip = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+                let _ = ExtTextOutW(hdc, x, y, ETO_CLIPPED, Some(&clip), PCWSTR(fit.text.as_ptr()), fit.text.len() as u32, None);
+            }
+        }
+        true
     }
 
     /// Queue sizes / own icons for rows `from..=to`.
@@ -1040,6 +1244,9 @@ impl SearchWindow {
         if generation != self.backend.meta_generation.load(Ordering::SeqCst) {
             return;
         }
+        if perf::on() {
+            perf::add(&perf::META, 1);
+        }
         let got: Vec<(EntryId, Meta)> = std::mem::take(&mut *self.backend.meta.lock().unwrap());
         {
             let mut m = self.meta.borrow_mut();
@@ -1054,6 +1261,15 @@ impl SearchWindow {
     }
 
     fn fill_dispinfo(&self, info: &mut NMLVDISPINFOW) {
+        let t = perf::on().then(Instant::now);
+        self.fill_dispinfo_(info);
+        if let Some(t) = t {
+            perf::add(&perf::DISPINFO, 1);
+            perf::add(&perf::DISPINFO_NS, t.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn fill_dispinfo_(&self, info: &mut NMLVDISPINFOW) {
         let item = &mut info.item;
         let Some(row) = self.row(item.iItem) else { return };
         if (item.mask & LVIF_TEXT).0 != 0 && !item.pszText.is_null() && item.cchTextMax > 0 {
@@ -1622,7 +1838,7 @@ impl SearchWindow {
             SendMessageW(self.list, LVM_SETITEMCOUNT, WPARAM(0), LPARAM(0));
         }
         *self.ids.borrow_mut() = Vec::new();
-        self.rows.borrow_mut().clear();
+        self.clear_rows();
         self.meta.borrow_mut().clear();
         *self.preview_data.borrow_mut() = None;
     }
@@ -1786,6 +2002,16 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     // SAFETY: plain query of our own parent.
     let parent = unsafe { GetParent(hwnd).unwrap_or_default() };
     match msg {
+        WM_PAINT if perf::on() => {
+            let t = Instant::now();
+            // SAFETY: default handling, timed.
+            let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            let ns = t.elapsed().as_nanos() as u64;
+            perf::add(&perf::PAINTS, 1);
+            perf::add(&perf::PAINT_NS, ns);
+            perf::PAINT_MAX_NS.fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let ctrl = key_down(VK_CONTROL);
@@ -1928,6 +2154,15 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 return None;
             }
             match hdr.code {
+                NM_CUSTOMDRAW => {
+                    // SAFETY: the notification is an NMLVCUSTOMDRAW.
+                    let cd = unsafe { &*(lparam.0 as *const NMLVCUSTOMDRAW) };
+                    return Some(LRESULT(match cd.nmcd.dwDrawStage {
+                        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as isize,
+                        CDDS_ITEMPREPAINT if s.draw_row(cd.nmcd.hdc, cd.nmcd.dwItemSpec as i32) => CDRF_SKIPDEFAULT as isize,
+                        _ => CDRF_DODEFAULT as isize,
+                    }));
+                }
                 LVN_GETDISPINFOW => {
                     // SAFETY: the notification is an NMLVDISPINFOW.
                     s.fill_dispinfo(unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) });
@@ -1935,6 +2170,9 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 LVN_ODCACHEHINT => {
                     // SAFETY: the notification is an NMLVCACHEHINT.
                     let h = unsafe { &*(lparam.0 as *const NMLVCACHEHINT) };
+                    if perf::on() {
+                        perf::add(&perf::HINTS, 1);
+                    }
                     s.request_meta(h.iFrom, h.iTo);
                 }
                 LVN_ITEMCHANGED => {
@@ -2093,8 +2331,140 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 /// open the window invisibly over a saved index, wait for the results and
 /// thumbnails, and write what it shows to a PNG.
 pub fn screenshot(args: &[String], at: usize) -> windows::core::Result<()> {
-    let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let out = args.get(at + 1).cloned().unwrap_or_else(|| "search.png".into());
+    let s = open_for_check(args)?;
+    pump_for(std::time::Duration::from_millis(500));
+    s.load_preview();
+    pump_for(std::time::Duration::from_millis(1500));
+    let r = crate::screenshot::capture_window(s.hwnd, &out);
+    log(&format!("search window check: {} results, {:.1} ms -> {out}", s.ids.borrow().len(), s.elapsed.get()));
+    println!("{} results, {:.1} ms", s.ids.borrow().len(), s.elapsed.get());
+    r
+}
+
+/// `--perf-search [--query q] [--filter kw] [--sort s]`: how scrolling the
+/// result list costs, on the user's index snapshot (read only; the window
+/// is transparent and click-through).
+pub fn perf_scroll(args: &[String]) -> windows::core::Result<()> {
+    let s = open_for_check(args)?;
+    pump_for(std::time::Duration::from_millis(800));
+    let n = s.ids.borrow().len();
+    // SAFETY: plain list view queries / scroll requests on our own control.
+    let (per_page, row_h) = unsafe {
+        let per = SendMessageW(s.list, LVM_GETCOUNTPERPAGE, WPARAM(0), LPARAM(0)).0.max(1) as i32;
+        let mut r = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+        SendMessageW(s.list, LVM_GETITEMRECT, WPARAM(0), LPARAM(&mut r as *mut _ as isize));
+        (per, (r.bottom - r.top).max(1))
+    };
+    println!("{n} results ({:.1} ms), {per_page} rows per page, row {row_h}px", s.elapsed.get());
+    let report = |what: &str, frames: &[f64], pumped: &[f64]| {
+        let mut f = frames.to_vec();
+        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| f.get(((f.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
+        let ld = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+        let paints = ld(&perf::PAINTS).max(1);
+        println!(
+            "{what}: frame p50 {:.1} ms, p95 {:.1}, max {:.1} | between frames max {:.1} ms | list paints {} avg {:.1} ms max {:.1} | dispinfo {} ({:.1} us each) | rows built {} ({:.1} us each) | cache hints {} | meta batches {}",
+            pct(0.5),
+            pct(0.95),
+            pct(1.0),
+            pumped.iter().cloned().fold(0.0, f64::max),
+            ld(&perf::PAINTS),
+            ld(&perf::PAINT_NS) as f64 / paints as f64 / 1e6,
+            ld(&perf::PAINT_MAX_NS) as f64 / 1e6,
+            ld(&perf::DISPINFO),
+            ld(&perf::DISPINFO_NS) as f64 / ld(&perf::DISPINFO).max(1) as f64 / 1e3,
+            ld(&perf::ROW_MISS),
+            ld(&perf::ROW_NS) as f64 / ld(&perf::ROW_MISS).max(1) as f64 / 1e3,
+            ld(&perf::HINTS),
+            ld(&perf::META),
+        );
+    };
+    // Each step: scroll, draw at once (what a thumb drag asks for), then
+    // ~16 ms of message handling (background rows arriving, timers).
+    let run = |what: &str, dy: i32, steps: usize| {
+        // SAFETY: our own control.
+        unsafe {
+            SendMessageW(s.list, LVM_ENSUREVISIBLE, WPARAM(0), LPARAM(0));
+        }
+        pump_for(std::time::Duration::from_millis(300));
+        perf::reset();
+        perf::ON.store(true, Ordering::SeqCst);
+        let mut frames = Vec::new();
+        let mut pumped = Vec::new();
+        for _ in 0..steps {
+            let t = Instant::now();
+            // SAFETY: as above.
+            unsafe {
+                SendMessageW(s.list, LVM_SCROLL, WPARAM(0), LPARAM(dy as isize));
+                let _ = UpdateWindow(s.list);
+            }
+            frames.push(t.elapsed().as_secs_f64() * 1e3);
+            let end = Instant::now() + std::time::Duration::from_millis(16);
+            let mut msg = MSG::default();
+            while Instant::now() < end {
+                // SAFETY: plain message pump.
+                unsafe {
+                    if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let t = Instant::now();
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        pumped.push(t.elapsed().as_secs_f64() * 1e3);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+        perf::ON.store(false, Ordering::SeqCst);
+        report(what, &frames, &pumped);
+    };
+    // The list drawn into an ordinary memory bitmap (no layered window in
+    // the way): the control's own paint cost.
+    let print = |what: &str| {
+        // SAFETY: GDI objects created and released here; our own control.
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(s.list, &mut rc);
+            let screen = GetDC(s.list);
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, rc.right.max(1), rc.bottom.max(1));
+            let old = SelectObject(mem, bmp);
+            let mut times = Vec::new();
+            SendMessageW(s.list, LVM_ENSUREVISIBLE, WPARAM(0), LPARAM(0));
+            for k in 0..30 {
+                if k > 0 {
+                    SendMessageW(s.list, LVM_SCROLL, WPARAM(0), LPARAM((row_h * per_page) as isize));
+                    // rows built outside the timing
+                    let top = SendMessageW(s.list, LVM_GETTOPINDEX, WPARAM(0), LPARAM(0)).0 as i32;
+                    for i in top..top + per_page {
+                        let _ = s.row(i);
+                    }
+                }
+                let t = Instant::now();
+                SendMessageW(s.list, WM_PRINTCLIENT, WPARAM(mem.0 as usize), LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize));
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(s.list, screen);
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{what}: WM_PRINTCLIENT full list p50 {:.1} ms, max {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+        }
+    };
+    print("print");
+    run("page steps (thumb drag)", row_h * per_page, (n as i32 / per_page).clamp(1, 80) as usize);
+    run("3-row steps (wheel)", row_h * 3, 80);
+    run("1-row steps", row_h, 80);
+    Ok(())
+}
+
+/// The search window over the user's index snapshot, transparent and
+/// click-through, with `--query` / `--filter` / `--sort` / `--days` applied
+/// and the results in.
+fn open_for_check(args: &[String]) -> windows::core::Result<Rc<SearchWindow>> {
+    let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let store = lr_settings::Store::default_location();
     let mut settings = store.load_settings().unwrap_or_default();
     if args.iter().any(|a| a == "--dark") {
@@ -2140,11 +2510,5 @@ pub fn screenshot(args: &[String], at: usize) -> windows::core::Result<()> {
     while s.generation.get() != s.shown_generation.get() && Instant::now() < end {
         pump_for(std::time::Duration::from_millis(50));
     }
-    pump_for(std::time::Duration::from_millis(500));
-    s.load_preview();
-    pump_for(std::time::Duration::from_millis(1500));
-    let r = crate::screenshot::capture_window(s.hwnd, &out);
-    log(&format!("search window check: {} results, {:.1} ms -> {out}", s.ids.borrow().len(), s.elapsed.get()));
-    println!("{} results, {:.1} ms", s.ids.borrow().len(), s.elapsed.get());
-    r
+    Ok(s)
 }
