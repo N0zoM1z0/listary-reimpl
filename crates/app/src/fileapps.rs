@@ -135,6 +135,7 @@ pub fn detect(hwnd: HWND) -> Option<FileApp> {
     let mut guard = CACHE.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
     match found {
+        Detect::Unsettled => None,
         Detect::Known(k) => {
             map.insert(key, (pid, Cached::Known(k)));
             k
@@ -160,6 +161,8 @@ pub fn detect(hwnd: HWND) -> Option<FileApp> {
 
 enum Detect {
     Known(Option<FileApp>),
+    /// The right process but not (yet) the right window title: ask again later.
+    Unsettled,
     NeedsUia,
 }
 
@@ -175,9 +178,17 @@ fn detect_now(hwnd: HWND) -> Detect {
     let k = match file.as_str() {
         "files.exe" if enabled(FileApp::Files) => {
             let t = window_text(hwnd);
-            (t == "Files" || t.contains("- Files")).then_some(FileApp::Files)
+            if !(t == "Files" || t.contains("- Files")) {
+                return Detect::Unsettled;
+            }
+            Some(FileApp::Files)
         }
-        "onecommander.exe" if enabled(FileApp::OneCommander) => (window_text(hwnd) == "OneCommander").then_some(FileApp::OneCommander),
+        "onecommander.exe" if enabled(FileApp::OneCommander) => {
+            if window_text(hwnd) != "OneCommander" {
+                return Detect::Unsettled;
+            }
+            Some(FileApp::OneCommander)
+        }
         "winrar.exe" if enabled(FileApp::WinRarExtract) && class == "#32770" => {
             (dlg_item(hwnd, 12320).is_some_and(|t| crate::shellwin::class_name(t) == "SysTabControl32")).then_some(FileApp::WinRarExtract)
         }

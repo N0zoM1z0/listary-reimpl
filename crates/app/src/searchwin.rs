@@ -866,7 +866,10 @@ impl SearchWindow {
         if q.is_blank() {
             return format!("{index}   ·   F3 preview   ·   Enter open   ·   Ctrl+Enter show in folder");
         }
-        format!("{} results{sort}   ·   {:.0} ms   ·   {index}", group_digits(n), self.elapsed.get())
+        // Fast searches refresh on their own (live_tick); slow ones wait for F5.
+        let auto = self.backend.app.settings.read().unwrap().search_window.live_update && self.elapsed.get() < 150.0;
+        let stale = if self.index_changed() && !auto { "   ·   index changed: F5 to refresh" } else { "" };
+        format!("{} results{sort}   ·   {:.0} ms   ·   {index}{stale}", group_digits(n), self.elapsed.get())
     }
 
     // ------------------------------------------------------------ rows
@@ -1446,15 +1449,22 @@ impl SearchWindow {
         *self.preview_data.borrow_mut() = None;
     }
 
+    /// Keep the results current while the index changes, cheaply: only for
+    /// the foreground window and only when the last search was fast;
+    /// otherwise the status line offers F5.
     fn live_tick(&self) {
         let live = self.backend.app.settings.read().unwrap().search_window.live_update;
-        let g = self.backend.app.index.generation.load(Ordering::SeqCst);
-        // SAFETY: plain query.
-        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        if live && visible && g != self.index_generation.get() && !self.query.borrow().is_blank() && self.generation.get() == self.shown_generation.get() {
+        // SAFETY: plain queries.
+        let foreground = unsafe { GetForegroundWindow() == self.hwnd && !IsIconic(self.hwnd).as_bool() };
+        let idle = self.generation.get() == self.shown_generation.get();
+        if live && foreground && idle && self.index_changed() && !self.query.borrow().is_blank() && self.elapsed.get() < 150.0 {
             self.request(true);
         }
         self.invalidate_status();
+    }
+
+    fn index_changed(&self) -> bool {
+        self.shown_generation.get() != 0 && self.backend.app.index.generation.load(Ordering::SeqCst) != self.index_generation.get()
     }
 
     fn on_key(&self, vk: u16) {
