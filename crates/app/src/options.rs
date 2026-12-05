@@ -20,7 +20,7 @@ const ID_IMPORT: usize = 3;
 const ID_FILE: usize = 4;
 const ID_CHECK0: usize = 100;
 
-const CHECKS: [&str; 7] = [
+const CHECKS: [&str; 10] = [
     "Fuzzy matching for file names (acronyms, subsequences)",
     "Rank results by usage history",
     "Hide the launcher when it loses focus",
@@ -28,14 +28,20 @@ const CHECKS: [&str; 7] = [
     "Jump new file dialogs to the current Explorer folder",
     "Type in Explorer and file dialogs to search",
     "Index NTFS volumes from the MFT (needs lr-service when not elevated)",
+    "Launcher hotkey again: continue the query in the search window",
+    "Work with Files and OneCommander (UI Automation)",
+    "Work with WPS file dialogs and WinRAR / Explzh extract dialogs",
 ];
 
 struct State {
     shared: Arc<Shared>,
     owner: HWND,
     checks: Vec<HWND>,
+    /// Check states when the window opened (grouped checks apply only when changed).
+    initial: Vec<bool>,
     theme: HWND,
     hotkey: HWND,
+    search_hotkey: HWND,
     max_results: HWND,
     folders: HWND,
 }
@@ -101,7 +107,7 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             s(560),
-            s(560),
+            s(680),
             None,
             None,
             instance,
@@ -145,7 +151,11 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             settings.quick_switch.auto_switch,
             settings.quick_switch.type_to_search,
             settings.index.ntfs,
+            settings.hotkeys.again_opens_search_window,
+            settings.file_apps.files && settings.file_apps.one_commander,
+            settings.file_apps.wps_file_dialog && settings.file_apps.winrar_extract_dialog && settings.file_apps.explzh,
         ];
+        let initial = values.to_vec();
         for (c, v) in checks.iter().zip(values) {
             set_checked(*c, v);
         }
@@ -165,17 +175,20 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
         ctl(w!("STATIC"), "Launcher hotkey:", 0, 16, y0 + 38, 130, 20, 0);
         let hotkey = ctl(w!("EDIT"), &settings.hotkeys.show_launcher, ES_AUTOHSCROLL as u32, 150, y0 + 34, 200, 24, 0);
         ctl(w!("STATIC"), "(DoubleCtrl or e.g. Alt+Space)", 0, 360, y0 + 38, 180, 20, 0);
-        ctl(w!("STATIC"), "Max file results:", 0, 16, y0 + 72, 130, 20, 0);
-        let max_results = ctl(w!("EDIT"), &settings.search.max_results.to_string(), (ES_NUMBER | ES_AUTOHSCROLL) as u32, 150, y0 + 68, 80, 24, 0);
-        ctl(w!("STATIC"), "Extra folders to index (one per line):", 0, 16, y0 + 104, 400, 20, 0);
+        ctl(w!("STATIC"), "Search window hotkey:", 0, 16, y0 + 72, 130, 20, 0);
+        let search_hotkey = ctl(w!("EDIT"), &settings.hotkeys.show_file_search, ES_AUTOHSCROLL as u32, 150, y0 + 68, 200, 24, 0);
+        ctl(w!("STATIC"), "(e.g. Ctrl+Alt+F; empty = none)", 0, 360, y0 + 72, 180, 20, 0);
+        ctl(w!("STATIC"), "Max file results:", 0, 16, y0 + 106, 130, 20, 0);
+        let max_results = ctl(w!("EDIT"), &settings.search.max_results.to_string(), (ES_NUMBER | ES_AUTOHSCROLL) as u32, 150, y0 + 102, 80, 24, 0);
+        ctl(w!("STATIC"), "Extra folders to index (one per line):", 0, 16, y0 + 138, 400, 20, 0);
         let folders_text = settings.index.custom_folders.iter().map(|c| c.path.clone()).collect::<Vec<_>>().join("\r\n");
-        let folders = ctl(w!("EDIT"), &folders_text, (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL.0, 16, y0 + 126, 515, 90, 0);
-        let yb = y0 + 232;
+        let folders = ctl(w!("EDIT"), &folders_text, (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL.0, 16, y0 + 160, 515, 90, 0);
+        let yb = y0 + 266;
         ctl(w!("BUTTON"), "Import Listary settings", 0, 16, yb, 170, 28, ID_IMPORT);
         ctl(w!("BUTTON"), "Open settings file", 0, 196, yb, 140, 28, ID_FILE);
         ctl(w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32, 350, yb, 85, 28, ID_SAVE);
         ctl(w!("BUTTON"), "Cancel", 0, 446, yb, 85, 28, ID_CANCEL);
-        STATE.with(|st| *st.borrow_mut() = Some(State { shared, owner, checks, theme, hotkey, max_results, folders }));
+        STATE.with(|st| *st.borrow_mut() = Some(State { shared, owner, checks, initial, theme, hotkey, search_hotkey, max_results, folders }));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -204,6 +217,18 @@ fn save() {
         s.quick_switch.auto_switch = c[4];
         s.quick_switch.type_to_search = c[5];
         s.index.ntfs = c[6];
+        s.hotkeys.again_opens_search_window = c[7];
+        // Grouped switches only overwrite the per-app values when toggled here.
+        if c[8] != st.initial[8] {
+            s.file_apps.files = c[8];
+            s.file_apps.one_commander = c[8];
+        }
+        if c[9] != st.initial[9] {
+            s.file_apps.wps_file_dialog = c[9];
+            s.file_apps.winrar_extract_dialog = c[9];
+            s.file_apps.explzh = c[9];
+        }
+        s.hotkeys.show_file_search = text_of(st.search_hotkey).trim().to_string();
         // SAFETY: plain query.
         let sel = unsafe { SendMessageW(st.theme, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
         s.appearance.theme = match sel {

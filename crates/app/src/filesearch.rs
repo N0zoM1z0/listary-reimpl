@@ -122,36 +122,110 @@ fn history_boosts(table: &FileTable, history: &History, query: &str, now: u64) -
 }
 
 /// Sort ids by a column. Folders come before files for name / path sorts.
+///
+/// Name and folder sorts run on packed keys (folder rank, folders first,
+/// eight folded name bytes at a time, MSD style), so half a million results
+/// sort in tens of milliseconds without comparing whole strings.
 pub fn sort_ids(table: &FileTable, ids: &mut [EntryId], key: SortKey, descending: bool) {
-    use std::cmp::Ordering as O;
-    let dir_first = |a: EntryId, b: EntryId| table.is_dir(b).cmp(&table.is_dir(a));
     match key {
-        SortKey::Score => {}
-        SortKey::Name => {
-            ids.sort_by_cached_key(|&id| (!table.is_dir(id), folded(table.name(id))));
-            if descending {
-                ids.reverse();
-            }
-        }
+        SortKey::Score => return,
+        SortKey::Name => sort_by_keys(table, ids, |_| 0),
         SortKey::Path => {
-            // One folded path string per distinct parent folder.
-            let mut parents: HashMap<EntryId, String> = HashMap::new();
-            for &id in ids.iter() {
-                let p = table.parent(id);
-                parents.entry(p).or_insert_with(|| folded(&table.path(p)));
+            // Rank every distinct parent folder by its folded path.
+            let mut parents: Vec<EntryId> = ids.iter().map(|&id| table.parent(id)).collect();
+            parents.sort_unstable();
+            parents.dedup();
+            let mut named: Vec<(String, EntryId)> = parents.into_iter().map(|p| (folded(&table.path(p)), p)).collect();
+            named.sort_unstable();
+            let mut rank = vec![0u32; table.slots()];
+            for (i, (_, p)) in named.into_iter().enumerate() {
+                rank[p as usize] = i as u32;
             }
-            ids.sort_by(|&a, &b| {
-                let o = parents[&table.parent(a)].cmp(&parents[&table.parent(b)]).then_with(|| dir_first(a, b)).then_with(|| cmp_folded(table.name(a), table.name(b)));
-                if descending { o.reverse() } else { o }
-            });
+            sort_by_keys(table, ids, |id| rank[table.parent(id) as usize]);
         }
-        SortKey::Modified => {
-            ids.sort_by(|&a, &b| {
-                let o = table.mtime(a).cmp(&table.mtime(b)).then(O::Equal);
-                if descending { o.reverse() } else { o }
-            });
+        SortKey::Modified => ids.sort_by_key(|&id| table.mtime(id)),
+    }
+    if descending {
+        ids.reverse();
+    }
+}
+
+/// Sort by (group, folders first, folded name, id).
+fn sort_by_keys(table: &FileTable, ids: &mut [EntryId], group: impl Fn(EntryId) -> u32) {
+    let mut keys: Vec<(u32, bool, u128, EntryId)> = ids
+        .iter()
+        .map(|&id| {
+            let name = table.name(id);
+            (group(id), !table.is_dir(id), (name_chunk(name, 0) as u128) << 64 | name_chunk(name, 1) as u128, id)
+        })
+        .collect();
+    keys.sort_unstable();
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() && keys[j].0 == keys[i].0 && keys[j].1 == keys[i].1 && keys[j].2 == keys[i].2 {
+            j += 1;
+        }
+        // A chunk ending in a 0 byte means the names ended: they are equal.
+        if j - i > 1 && keys[i].2 & 0xFF != 0 {
+            let mut run: Vec<(u64, EntryId)> = keys[i..j].iter().map(|k| (0, k.3)).collect();
+            refine(table, &mut run, 2);
+            for (k, r) in keys[i..j].iter_mut().zip(run) {
+                k.3 = r.1;
+            }
+        }
+        i = j;
+    }
+    for (slot, k) in ids.iter_mut().zip(keys) {
+        *slot = k.3;
+    }
+}
+
+/// Order a run of names that agree on their first `depth` chunks.
+fn refine(table: &FileTable, run: &mut [(u64, EntryId)], depth: usize) {
+    for e in run.iter_mut() {
+        e.0 = name_chunk(table.name(e.1), depth);
+    }
+    run.sort_unstable();
+    let mut i = 0;
+    while i < run.len() {
+        let mut j = i + 1;
+        while j < run.len() && run[j].0 == run[i].0 {
+            j += 1;
+        }
+        if j - i > 1 && run[i].0 & 0xFF != 0 && depth < 64 {
+            refine(table, &mut run[i..j], depth + 1);
+        }
+        i = j;
+    }
+}
+
+/// Bytes `8*depth .. 8*depth+8` of the folded name, big-endian, zero padded:
+/// compares like the folded strings themselves (UTF-8 byte order is code
+/// point order, and names never contain NUL).
+fn name_chunk(name: &str, depth: usize) -> u64 {
+    let mut out = [0u8; 8];
+    let skip = depth * 8;
+    if name.is_ascii() {
+        for (d, b) in out.iter_mut().zip(name.bytes().skip(skip)) {
+            *d = b.to_ascii_lowercase();
+        }
+    } else {
+        let mut pos = 0;
+        let mut buf = [0u8; 4];
+        'outer: for c in name.chars().map(lr_matcher::fold::fold) {
+            for &b in c.encode_utf8(&mut buf).as_bytes() {
+                if pos >= skip + 8 {
+                    break 'outer;
+                }
+                if pos >= skip {
+                    out[pos - skip] = b;
+                }
+                pos += 1;
+            }
         }
     }
+    u64::from_be_bytes(out)
 }
 
 fn folded(s: &str) -> String {
@@ -162,6 +236,8 @@ fn folded(s: &str) -> String {
     }
 }
 
+/// Reference order for the packed sorts (tests).
+#[cfg(test)]
 fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
@@ -269,6 +345,49 @@ mod tests {
         assert_eq!(names(&t, &run(&t, &s, &h, &q, 10_000, 1, &c)), vec!["notes-b.md", "notes-a.md"]);
         let q = WindowQuery { descending: false, ..q };
         assert_eq!(names(&t, &run(&t, &s, &h, &q, 10_000, 1, &c)), vec!["notes-a.md", "notes-b.md"]);
+    }
+
+    #[test]
+    fn packed_sorts_match_plain_comparisons() {
+        let mut t = FileTable::new();
+        let r = t.add_root("C:", 0);
+        let mut ids = Vec::new();
+        let names = ["Zeta.txt", "alpha.txt", "ALPHA-long-name-1.txt", "alpha-long-name-2.txt", "Élan.md", "elan.md", "报告.docx", "报告2.docx", "a", "B", "alpha.txt"];
+        for (i, folder) in ["src", "Docs", "docs-archive", "Ärger"].iter().enumerate() {
+            let f = t.push(r, folder, FileAttributes(FileAttributes::DIRECTORY), i as u32);
+            ids.push(f);
+            for (j, n) in names.iter().enumerate() {
+                ids.push(t.push(f, n, FileAttributes(FileAttributes::ARCHIVE), (i * 100 + j) as u32));
+            }
+        }
+        let plain_name = |a: &EntryId, b: &EntryId| t.is_dir(*b).cmp(&t.is_dir(*a)).then_with(|| cmp_folded(t.name(*a), t.name(*b))).then(a.cmp(b));
+        let mut want = ids.clone();
+        want.sort_by(plain_name);
+        let mut got = ids.clone();
+        sort_ids(&t, &mut got, SortKey::Name, false);
+        assert_eq!(got, want);
+        let mut want = ids.clone();
+        want.sort_by(|a, b| folded(&t.path(t.parent(*a))).cmp(&folded(&t.path(t.parent(*b)))).then_with(|| plain_name(a, b)));
+        let mut got = ids.clone();
+        sort_ids(&t, &mut got, SortKey::Path, false);
+        assert_eq!(got, want);
+    }
+
+    /// `LR_BENCH_INDEX=build/linux.lrix cargo test --release -p lr-app bench_sorts -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_sorts() {
+        let Ok(p) = std::env::var("LR_BENCH_INDEX") else { return };
+        let t = FileTable::load(std::path::Path::new(&p)).unwrap();
+        let s = Settings::default();
+        let h = History::default();
+        let c = AtomicBool::new(false);
+        for sort in [SortKey::Score, SortKey::Name, SortKey::Path, SortKey::Modified] {
+            let q = WindowQuery { text: "a".into(), sort, descending: false, ..Default::default() };
+            let t0 = std::time::Instant::now();
+            let r = run(&t, &s, &h, &q, 0, 4, &c);
+            println!("{sort:?}: {} results in {:.1} ms", r.ids.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     #[test]
