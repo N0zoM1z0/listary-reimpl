@@ -52,7 +52,8 @@ and Ctrl+G use the same menus.
 Desktop, Documents, Downloads to begin with, then your own. The ☆ on the
 right of the menu's "Favorites" title adds the folder the menu was opened
 over (you name it); ★ there means it is a favorite already — click it to
-rename or remove it. Options → "Edit favorites…" adds folders, renames,
+rename or remove it. Options → "Edit favorites…" (the Options window and these dialogs follow
+the light / dark theme) adds folders, renames,
 removes, reorders and restores the defaults. Favorites are also found by
 name in the launcher. File dialogs cannot show Quick Access / Home, so it
 is left out of the menus over them.

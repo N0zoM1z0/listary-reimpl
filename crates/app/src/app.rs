@@ -1413,6 +1413,9 @@ pub fn run() -> windows::core::Result<()> {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--screenshot-dialogs") {
+        return screenshot_dialogs(&args, i);
+    }
     if let Some(i) = args.iter().position(|a| a == "--screenshot-menu") {
         return screenshot_menu(&args, i);
     }
@@ -1629,6 +1632,58 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
 /// `--screenshot-menu <out-prefix> [--dark]`: the double-click menu (and its
 /// History submenu) drawn invisibly and captured to `<prefix>.png` /
 /// `<prefix>-sub.png`.
+/// `--screenshot-dialogs <prefix> [--dark]`: Options, the favorites manager
+/// and the favorite name box, transparent and click-through, captured to
+/// `<prefix>-options.png`, `-favorites.png`, `-name.png`. Nothing is saved.
+fn screenshot_dialogs(args: &[String], at: usize) -> windows::core::Result<()> {
+    use crate::util::pump_for;
+    let prefix = args.get(at + 1).cloned().unwrap_or_else(|| "dialogs".into());
+    let dark = args.iter().any(|a| a == "--dark");
+    let store = Store::default_location();
+    let mut settings = store.load_settings().unwrap_or_default();
+    settings.seed_favorites();
+    crate::favorites::fill_names(&mut settings);
+    settings.appearance.theme = if dark { Theme::Dark } else { Theme::Light };
+    let index = IndexService::from_table(store.clone(), lr_index::FileTable::new(), String::new());
+    let scratch = Store::new(std::env::temp_dir().join("listary-reimpl-screenshot"));
+    let shared = Arc::new(Shared::new(index, settings, History::default(), scratch));
+    crate::darkui::set_offscreen(true);
+    crate::darkui::force_palette(Some(palette_for(if dark { Theme::Dark } else { Theme::Light })));
+    let capture = |class: PCWSTR, out: &str| {
+        pump_for(std::time::Duration::from_millis(600));
+        // SAFETY: plain lookup; closing our own window after the capture.
+        unsafe {
+            if let Ok(h) = FindWindowW(class, None) {
+                let _ = crate::screenshot::capture_window(h, out);
+                let _ = DestroyWindow(h);
+            }
+        }
+    };
+    crate::options::show(HWND::default(), shared.clone());
+    capture(w!("ListaryReimplOptions"), &format!("{prefix}-options.png"));
+    crate::favorites::manage(HWND::default(), shared.clone());
+    capture(w!("ListaryReimplFavorites"), &format!("{prefix}-favorites.png"));
+    static OUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    *OUT.lock().unwrap() = format!("{prefix}-name.png");
+    unsafe extern "system" fn shoot(_h: HWND, _m: u32, id: usize, _t: u32) {
+        if let Some(d) = crate::favorites::dialog_window() {
+            let out = OUT.lock().unwrap().clone();
+            let _ = crate::screenshot::capture_window(d, &out);
+            // SAFETY: cancelling our own dialog; stop this timer.
+            unsafe {
+                let _ = PostMessageW(d, WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
+                let _ = KillTimer(None, id);
+            }
+        }
+    }
+    // SAFETY: thread timer serviced by the dialog loop.
+    unsafe {
+        SetTimer(None, 0, 600, Some(shoot));
+    }
+    let _ = crate::favorites::dialog("Downloads", r"C:\Users\Public\Downloads", true);
+    Ok(())
+}
+
 fn screenshot_menu(args: &[String], at: usize) -> windows::core::Result<()> {
     let out = args.get(at + 1).cloned().unwrap_or_else(|| "menu".into());
     let store = Store::default_location();
@@ -1814,6 +1869,11 @@ pub(crate) fn test_wheel(n: usize, deltas: &[i32]) -> Vec<(usize, usize)> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// The launcher's palette (the dialogs follow it).
+pub fn current_palette() -> Palette {
+    with_app(|a| a.palette).unwrap_or_else(|| palette_for(Theme::System))
 }
 
 /// The warm-ups a running app has done by the time the user acts.

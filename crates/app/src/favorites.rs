@@ -233,7 +233,7 @@ pub fn test_set_name(text: &str) {
 
 fn scale_for(hwnd: HWND) -> f32 {
     // SAFETY: plain query.
-    unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 }
+    unsafe { (if hwnd.0.is_null() { windows::Win32::UI::HiDpi::GetDpiForSystem() } else { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.0 }
 }
 
 /// "Add to favorites" / "Edit favorite": name (editable) and path; modal.
@@ -265,7 +265,7 @@ pub fn dialog(name: &str, path: &str, editing: bool) -> Outcome {
         let wa = mi.rcWork;
         let title = if editing { w!("Edit favorite") } else { w!("Add to favorites") };
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | crate::darkui::ex_style(),
             DIALOG_CLASS,
             title,
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -313,8 +313,13 @@ pub fn dialog(name: &str, path: &str, editing: bool) -> Outcome {
         DIALOG.with(|d| *d.borrow_mut() = Some((hwnd, edit)));
         RESULT.with(|r| *r.borrow_mut() = None);
         DONE.with(|d| d.set(false));
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        crate::app::force_foreground(hwnd);
+        crate::darkui::style(hwnd, crate::darkui::palette());
+        if crate::darkui::offscreen() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            crate::app::force_foreground(hwnd);
+        }
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
         SendMessageW(edit, windows::Win32::UI::Controls::EM_SETSEL, WPARAM(0), LPARAM(-1));
 
@@ -347,6 +352,9 @@ fn end_dialog(outcome: Outcome) {
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(r) = crate::darkui::handle(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     match msg {
         WM_COMMAND => {
             match (wparam.0 & 0xFFFF) as i32 {
@@ -430,7 +438,7 @@ pub fn manage(owner: HWND, shared: Arc<Shared>) {
         let scale = scale_for(owner);
         let s = |v: i32| (v as f32 * scale) as i32;
         let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            crate::darkui::ex_style(),
             MANAGER_CLASS,
             w!("Favorites"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
@@ -476,8 +484,13 @@ pub fn manage(owner: HWND, shared: Arc<Shared>) {
         ctl(w!("BUTTON"), "Close", BS_DEFPUSHBUTTON as u32, 466, 318, 130, 28, ID_CLOSE);
         MANAGER.with(|m| *m.borrow_mut() = Some(Manager { shared, list }));
         refill(0);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        crate::darkui::style(hwnd, crate::darkui::palette());
+        if crate::darkui::offscreen() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 
@@ -492,7 +505,7 @@ fn refill(sel: usize) {
             SendMessageW(m.list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             for f in &favs {
                 let shown = if is_shell_path(&f.path) { resolve(&f.path).0.unwrap_or_default() } else { f.path.clone() };
-                let line = if shown.is_empty() { name(f) } else { format!("{}\t—  {}", name(f), shown) };
+                let line = if shown.is_empty() { name(f) } else { format!("{}   —   {}", name(f), shown) };
                 let t = WStr::new(&line);
                 SendMessageW(m.list, LB_ADDSTRING, WPARAM(0), LPARAM(t.pcwstr().0 as isize));
             }
@@ -590,6 +603,9 @@ fn on_manager_command(hwnd: HWND, id: usize, code: u32) {
 }
 
 unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(r) = crate::darkui::handle(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     match msg {
         WM_COMMAND => {
             on_manager_command(hwnd, wparam.0 & 0xFFFF, ((wparam.0 >> 16) & 0xFFFF) as u32);

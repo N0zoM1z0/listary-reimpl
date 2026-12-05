@@ -20,6 +20,8 @@ const ID_IMPORT: usize = 3;
 const ID_FILE: usize = 4;
 const ID_FAVORITES: usize = 5;
 const ID_CHECK0: usize = 100;
+/// The check boxes' labels (clicking one toggles its box).
+const ID_LABEL0: usize = 200;
 
 const CHECKS: [&str; 12] = [
     "Fuzzy matching for file names (acronyms, subsequences)",
@@ -100,17 +102,17 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let scale = GetDpiForWindow(owner).max(96) as f32 / 96.0;
+        let scale = (if owner.0.is_null() { windows::Win32::UI::HiDpi::GetDpiForSystem() } else { GetDpiForWindow(owner) }).max(96) as f32 / 96.0;
         let s = |v: i32| (v as f32 * scale) as i32;
         let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            crate::darkui::ex_style(),
             CLASS,
             w!("listary-reimpl Options"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             s(560),
-            s(766),
+            s(718),
             None,
             None,
             instance,
@@ -144,7 +146,10 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
         let settings = shared.settings.read().unwrap().clone();
         let mut checks = Vec::new();
         for (i, label) in CHECKS.iter().enumerate() {
-            checks.push(ctl(w!("BUTTON"), label, BS_AUTOCHECKBOX as u32, 16, 12 + i as i32 * 26, 520, 22, ID_CHECK0 + i));
+            // A text-less box and a clickable label: a themed check box keeps
+            // its text black under a dark theme.
+            checks.push(ctl(w!("BUTTON"), "", BS_AUTOCHECKBOX as u32, 16, 12 + i as i32 * 26, 20, 22, ID_CHECK0 + i));
+            ctl(w!("STATIC"), label, 0x0100 /* SS_NOTIFY */, 40, 14 + i as i32 * 26, 496, 20, ID_LABEL0 + i);
         }
         let values = [
             settings.search.fuzzy,
@@ -180,9 +185,9 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
         ctl(w!("STATIC"), "Launcher hotkey:", 0, 16, y0 + 38, 130, 20, 0);
         let hotkey = ctl(w!("EDIT"), &settings.hotkeys.show_launcher, ES_AUTOHSCROLL as u32, 150, y0 + 34, 200, 24, 0);
         ctl(w!("STATIC"), "(DoubleCtrl or e.g. Alt+Space)", 0, 360, y0 + 38, 180, 20, 0);
-        ctl(w!("STATIC"), "Search window hotkey:", 0, 16, y0 + 72, 130, 20, 0);
+        ctl(w!("STATIC"), "Search hotkey:", 0, 16, y0 + 72, 130, 20, 0);
         let search_hotkey = ctl(w!("EDIT"), &settings.hotkeys.show_file_search, ES_AUTOHSCROLL as u32, 150, y0 + 68, 200, 24, 0);
-        ctl(w!("STATIC"), "(e.g. Ctrl+Alt+F; empty = none)", 0, 360, y0 + 72, 180, 20, 0);
+        ctl(w!("STATIC"), "(e.g. Ctrl+Alt+F)", 0, 360, y0 + 72, 180, 20, 0);
         ctl(w!("STATIC"), "Max file results:", 0, 16, y0 + 106, 130, 20, 0);
         let max_results = ctl(w!("EDIT"), &settings.search.max_results.to_string(), (ES_NUMBER | ES_AUTOHSCROLL) as u32, 150, y0 + 102, 80, 24, 0);
         ctl(w!("STATIC"), "Favorites:", 0, 16, y0 + 140, 130, 20, 0);
@@ -197,8 +202,13 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
         ctl(w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32, 350, yb, 85, 28, ID_SAVE);
         ctl(w!("BUTTON"), "Cancel", 0, 446, yb, 85, 28, ID_CANCEL);
         STATE.with(|st| *st.borrow_mut() = Some(State { shared, owner, checks, initial, theme, hotkey, search_hotkey, max_results, folders }));
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        crate::darkui::style(hwnd, crate::darkui::palette());
+        if crate::darkui::offscreen() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 
@@ -270,10 +280,21 @@ fn save() {
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(r) = crate::darkui::handle(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
+                _ if (ID_LABEL0..ID_LABEL0 + CHECKS.len()).contains(&id) => {
+                    // A click on a check box's label toggles the box.
+                    STATE.with(|st| {
+                        if let Some(c) = st.borrow().as_ref().and_then(|s| s.checks.get(id - ID_LABEL0).copied()) {
+                            set_checked(c, !checked(c));
+                        }
+                    });
+                }
                 ID_SAVE => {
                     save();
                     // SAFETY: closing our own window.

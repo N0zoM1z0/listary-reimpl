@@ -23,6 +23,8 @@ mod actions;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod darkui;
+#[cfg(windows)]
 mod dialogbar;
 #[cfg(windows)]
 mod favorites;
