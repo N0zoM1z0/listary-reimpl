@@ -810,6 +810,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            crate::searchwin::shutdown();
             with_app(|a| {
                 a.shared.index.shutdown();
                 tray::remove(a.hwnd);

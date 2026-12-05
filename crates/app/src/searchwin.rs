@@ -411,6 +411,16 @@ pub fn owns(hwnd: HWND) -> bool {
     sw().is_some_and(|s| s.hwnd == hwnd)
 }
 
+/// Remember the window layout when the app exits with the window open.
+pub fn shutdown() {
+    if let Some(s) = sw() {
+        // SAFETY: plain query.
+        if unsafe { IsWindowVisible(s.hwnd).as_bool() } {
+            s.save_settings();
+        }
+    }
+}
+
 /// Show the window (created on first use), optionally with a query.
 pub fn show(shared: &Arc<Shared>, query: Option<&str>) {
     let s = match sw() {

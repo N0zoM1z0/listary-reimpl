@@ -136,6 +136,13 @@ pub fn import_listary(settings_dir: &Path, settings: &mut Settings, history: &mu
                 settings.hotkeys.show_file_search = s.to_string();
             }
         });
+        take("Hotkey.PressShowListaryHotkeyAgainBehavior", &mut |v| {
+            match v.as_str() {
+                Some("hide") => settings.hotkeys.again_opens_search_window = false,
+                Some("switch_to_file_search") => settings.hotkeys.again_opens_search_window = true,
+                _ => {}
+            }
+        });
         take("Hotkey.QuickSwitch", &mut |v| {
             if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
                 settings.hotkeys.quick_switch = s.to_string();
@@ -336,7 +343,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lr-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let prefs = r#"{
-          "Settings": { "Hotkey.ShowListary": "Ctrl+Alt+Space", "General.EnableAutoQuickSwitch": false, "Appearance.Theme": "Dark", "FileSearchWindow.ShowPreview": false, "FileSearchWindow.WindowWidth": 1234.0 },
+          "Settings": { "Hotkey.ShowListary": "Ctrl+Alt+Space", "General.EnableAutoQuickSwitch": false, "Appearance.Theme": "Dark", "FileSearchWindow.ShowPreview": false, "FileSearchWindow.WindowWidth": 1234.0, "Hotkey.PressShowListaryHotkeyAgainBehavior": "hide" },
           "DiskSearch": {
             "SearchFilter": {
               "Deletions": ["d44bbf81-ec87-4dce-8451-eab928f1c0c8"],
@@ -360,6 +367,7 @@ mod tests {
         assert!(!s.quick_switch.auto_switch);
         assert_eq!(s.appearance.theme, Theme::Dark);
         assert_eq!((s.search_window.show_preview, s.search_window.width), (false, 1234));
+        assert!(!s.hotkeys.again_opens_search_window);
         assert!(s.filter("video").is_none());
         assert_eq!(s.filter("doc").unwrap().extensions, "md;txt");
         let p = s.filter("proj").unwrap();
