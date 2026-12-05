@@ -2738,6 +2738,27 @@ pub fn perf_scroll(args: &[String]) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// `--perf-memory`: the search window (transparent, click-through) with
+/// `query`, results in.
+pub(crate) fn perf_query(shared: &Arc<Shared>, query: &str) {
+    let s = match sw() {
+        Some(s) => s,
+        None => match SearchWindow::create(shared.clone(), true) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+    };
+    // SAFETY: showing our transparent window without activation.
+    unsafe {
+        let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+    }
+    s.set_query(query);
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while s.generation.get() != s.shown_generation.get() && Instant::now() < end {
+        pump_for(std::time::Duration::from_millis(50));
+    }
+}
+
 /// The search window over the user's index snapshot, transparent and
 /// click-through, with `--query` / `--filter` / `--sort` / `--days` applied
 /// and the results in.

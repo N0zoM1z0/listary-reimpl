@@ -1419,6 +1419,9 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--screenshot-launcher") {
         return screenshot_launcher(&args, i);
     }
+    if args.iter().any(|a| a == "--perf-memory") {
+        return perf_memory();
+    }
     if args.iter().any(|a| a == "--perf-events") {
         crate::quickswitch::perf_events();
         return Ok(());
@@ -1848,4 +1851,128 @@ pub fn open_options(hwnd: HWND) {
     if let Some(shared) = shared {
         options::show(hwnd, shared);
     }
+}
+
+/// (private MB, threads) of this process.
+fn process_usage() -> (f64, usize) {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+    // SAFETY: plain queries of our own process; the snapshot handle is closed.
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, pmc.cb);
+        let mut n = 0;
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
+            let me = GetCurrentProcessId();
+            let mut te = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut ok = Thread32First(snap, &mut te).is_ok();
+            while ok {
+                if te.th32OwnerProcessID == me {
+                    n += 1;
+                }
+                ok = Thread32Next(snap, &mut te).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        (pmc.PrivateUsage as f64 / 1048576.0, n)
+    }
+}
+
+/// `--perf-memory`: what each part of the app costs in private memory and
+/// threads, step by step as the running app goes through them (hidden
+/// windows; no global hooks besides the WinEvent ones; the user's own
+/// instance is left alone).
+fn perf_memory() -> windows::core::Result<()> {
+    use crate::util::pump_for;
+    let mut last = process_usage();
+    let mut step = |what: &str| {
+        pump_for(std::time::Duration::from_millis(1500));
+        let now = process_usage();
+        println!("{:<44} private {:7.1} MB ({:+6.1})   threads {:3} ({:+3})", what, now.0, now.0 - last.0, now.1, now.1 as i64 - last.1 as i64);
+        last = now;
+    };
+    step("start (COM, OLE)");
+    let store = Store::default_location();
+    let mut settings = store.load_settings().unwrap_or_default();
+    settings.quick_switch.auto_switch = false;
+    let history = store.load_history().unwrap_or_default();
+    step("settings + history");
+    let table = lr_index::FileTable::load(&store.index_path()).unwrap_or_default();
+    let n = table.len();
+    let mut table = table;
+    step(&format!("index snapshot ({n} entries)"));
+    // What the first file created after start (a USN record) costs.
+    if n > 0 {
+        let parent: lr_index::EntryId = 0;
+        table.push(parent, "perf-memory-probe.txt", lr_core::FileAttributes(0), 0);
+        step("  + one new entry (columns grow)");
+    }
+    let index = IndexService::from_table(store.clone(), table, String::new());
+    let apps = crate::indexer::apps_table();
+    step(&format!("Start Menu apps ({} entries)", apps.len()));
+    drop(apps);
+    // A scratch store: nothing is written to the user's files.
+    let scratch = Store::new(std::env::temp_dir().join("listary-reimpl-perf"));
+    let shared = Arc::new(Shared::new(index, settings, history, scratch));
+    test_start(shared.clone())?;
+    step("launcher window + dialog bar");
+    with_app(|a| a.warm_up());
+    step("launcher warm-up (render, icon threads)");
+    crate::uia::warm();
+    step("UI Automation");
+    shellwin::refresh_open_folders();
+    step("open folders (IShellWindows)");
+    crate::popupmenu::warm_icons(vec!["C:\\Windows".into()]);
+    step("menu icons");
+    if let Ok(exe) = std::env::current_exe() {
+        crate::shellmenu::warm(&[exe.to_string_lossy().into_owned(), exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()]);
+    }
+    pump_for(std::time::Duration::from_secs(6));
+    step("context menu handlers (shell extensions)");
+    test_type("a");
+    pump_for(std::time::Duration::from_secs(2));
+    step("launcher search \"a\" + icons");
+    crate::popupmenu::set_invisible(true);
+    unsafe extern "system" fn close_menu(_h: HWND, _m: u32, id: usize, _t: u32) {
+        if crate::popupmenu::painted() {
+            crate::popupmenu::mouse_down_at(POINT { x: -30000, y: -30000 });
+            // SAFETY: stop this timer.
+            unsafe {
+                let _ = KillTimer(None, id);
+            }
+        }
+    }
+    // SAFETY: thread timer serviced by the menu loop.
+    unsafe {
+        SetTimer(None, 0, 300, Some(close_menu));
+    }
+    let entries = crate::mouse::menu_entries(&shared, HWND::default(), std::env::var("USERPROFILE").ok().as_deref());
+    let _ = crate::popupmenu::track(entries.clone(), POINT { x: 100, y: 100 }, palette_for(Theme::Light));
+    step("double-click menu (Direct2D, icons)");
+    // Repeats: anything that keeps growing is a leak.
+    for round in 1..=5 {
+        // SAFETY: as above.
+        unsafe {
+            SetTimer(None, 0, 300, Some(close_menu));
+        }
+        let _ = crate::popupmenu::track(entries.clone(), POINT { x: 100, y: 100 }, palette_for(Theme::Light));
+        step(&format!("  menu again #{round}"));
+    }
+    for (round, q) in ["b", "c", "d", "e", "f"].iter().enumerate() {
+        test_type(q);
+        pump_for(std::time::Duration::from_secs(1));
+        step(&format!("  launcher search \"{q}\" #{}", round + 1));
+    }
+    crate::searchwin::perf_query(&shared, "a");
+    pump_for(std::time::Duration::from_secs(3));
+    step("search window \"a\" (all matches)");
+    for (round, q) in ["b", "c", "sora", "e", "f"].iter().enumerate() {
+        crate::searchwin::perf_query(&shared, q);
+        pump_for(std::time::Duration::from_secs(2));
+        step(&format!("  search window \"{q}\" #{}", round + 1));
+    }
+    pump_for(std::time::Duration::from_secs(60));
+    step("idle 60 s");
+    Ok(())
 }

@@ -112,3 +112,28 @@ view, and arriving sizes repaint the list at most every 80 ms. With them
 p95 136 ms.
 
 Idle cost of the running app (60 s, nothing used): 0 ms CPU.
+
+## Memory by part (`--perf-memory`, Windows, 1.06 M-entry index)
+
+Each step as the running app goes through it; private bytes / threads.
+
+| Step | Private | Threads |
+| --- | ---: | ---: |
+| index snapshot loaded | +51.8 MB | 0 |
+| first file created after start | +1.5 MB (was +24.7 MB) | 0 |
+| launcher window + dialog bar | +6.3 MB | +7 |
+| UI Automation | +1.2 MB | +5 |
+| context menu handlers (shell extensions) | +5.8 MB | +8 |
+| launcher search + icons | +8.1 MB | 0 |
+| double-click menu | +8.4 MB | +5 |
+| search window, every match of `a` | +4.3 MB | +6 |
+| total after all of it, then 60 s idle | 81.6 MB | 27 |
+
+Repeating menus, launcher searches and search-window queries five times
+each leaves private bytes flat (no leak). The threads that come and go are
+the system thread pool's (14 of them leave after a minute idle).
+
+The index columns are exactly full after loading a snapshot; with `Vec`'s
+doubling the first file created after start doubled every column (+25 MB
+of commit, +50 MB once the name bytes doubled too). They now grow in
+steps of 1/16.

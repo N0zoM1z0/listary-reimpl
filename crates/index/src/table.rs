@@ -66,6 +66,18 @@ pub struct EntryInfo<'a> {
     pub priority: Priority,
 }
 
+/// Make room for `extra` more items in steps of 1/16 of the column (at
+/// least 4096) instead of `Vec`'s doubling: a loaded snapshot's columns are
+/// exactly full, and the first file created after start would otherwise
+/// double every column — ~25 MB of commit for a million entries, ~50 MB
+/// once the name bytes double too. Still geometric, so building stays
+/// amortised O(1).
+fn grow<T>(v: &mut Vec<T>, extra: usize) {
+    if v.len() + extra > v.capacity() {
+        v.reserve_exact((v.capacity() / 16).max(4096).max(extra));
+    }
+}
+
 impl FileTable {
     pub fn new() -> Self {
         Self::default()
@@ -116,6 +128,7 @@ impl FileTable {
     fn insert(&mut self, parent: EntryId, name: &str, attrs: FileAttributes, mtime: u32, extra: u16) -> EntryId {
         let name = truncate_name(name);
         let off = self.names.len() as u32;
+        grow(&mut self.names, name.len());
         self.names.extend_from_slice(name.as_bytes());
         let mut flags = extra;
         if attrs.is_dir() {
@@ -138,6 +151,14 @@ impl FileTable {
             id
         } else {
             let id = self.slots() as EntryId;
+            grow(&mut self.mask, 1);
+            grow(&mut self.parent, 1);
+            grow(&mut self.name_off, 1);
+            grow(&mut self.name_len, 1);
+            grow(&mut self.flags, 1);
+            grow(&mut self.attrs, 1);
+            grow(&mut self.mtime, 1);
+            grow(&mut self.priority, 1);
             self.mask.push(mask);
             self.parent.push(parent);
             self.name_off.push(off);
@@ -174,6 +195,7 @@ impl FileTable {
         if self.name(id) != new_name {
             self.dead_name_bytes += self.name_len[i] as usize;
             self.name_off[i] = self.names.len() as u32;
+            grow(&mut self.names, new_name.len());
             self.names.extend_from_slice(new_name.as_bytes());
             self.name_len[i] = new_name.len() as u16;
             self.mask[i] = name_mask(new_name);
