@@ -66,7 +66,9 @@ time) instead of string comparisons. Calls into other processes (UI
 Automation, `WM_GETTEXT`) always run off the UI thread or with timeouts;
 so do shell extensions (context menus), icon extraction and program
 starts. The launcher renders with software Direct2D (no Direct3D device).
-A search bar window follows file dialogs (`dialogbar.rs`).
+A search bar window follows file dialogs (`dialogbar.rs`); Listary-style
+menus (double-click, dialog bar, Ctrl+G) are drawn by `popupmenu.rs`
+(Direct2D, nested message loop like `TrackPopupMenu`).
 Modal UI (context menus, tray menu) runs without holding the app state
 borrow so re-entrant messages are safe.
 

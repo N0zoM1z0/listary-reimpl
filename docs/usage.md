@@ -43,7 +43,10 @@ In Explorer or a file dialog, just start typing to search: a one-line
 search bar opens in the window's bottom-right corner, results open above
 it; folder results open in that window. **Double-click empty space** in a
 folder for the Listary menu: Search…, favorites, History, open folders,
-Open PowerShell here, Copy folder path.
+Open PowerShell here, Copy folder path. Folders in these menus expand into
+their subfolders (hover or →), so you can walk down a tree; ↑ ↓, Enter,
+← / Esc and first letters work as in any menu. The dialog bar's ★ 🕒 📂
+and Ctrl+G use the same menus.
 
 **File dialogs** (a browser's upload dialog, Open / Save As of any program):
 a search bar sits under the dialog. Its search field finds files anywhere:
