@@ -75,15 +75,66 @@ impl QuickSwitch {
     }
 }
 
+/// A `#32770` that came to the foreground before its contents existed.
+static PENDING: AtomicIsize = AtomicIsize::new(0);
+static ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// `WM_TIMER` id on the target window for [`recheck`].
+pub const TIMER_RECHECK: usize = 3;
+
 unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _id_child: i32, _thread: u32, _time: u32) {
     if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
         return;
     }
+    PENDING.store(0, Ordering::SeqCst);
     if shellwin::classify(hwnd).is_dialog() {
-        post(HWND(TARGET.load(Ordering::SeqCst) as *mut _), WM_APP_DIALOG, 0, hwnd.0 as isize);
+        found_dialog(hwnd);
+        return;
     }
     // The dialog search bar follows every foreground change (show / hide).
     crate::dialogbar::on_foreground(hwnd);
+    // A file dialog takes the foreground while it is still being built
+    // (browsers' upload dialogs especially): its file list and file-name
+    // box appear a moment later. Look again for a while.
+    if shellwin::class_name(hwnd) == "#32770" {
+        PENDING.store(hwnd.0 as isize, Ordering::SeqCst);
+        ATTEMPTS.store(0, Ordering::SeqCst);
+        // SAFETY: timer on our own (UI-thread) window.
+        unsafe {
+            let _ = SetTimer(HWND(TARGET.load(Ordering::SeqCst) as *mut _), TIMER_RECHECK, 100, None);
+        }
+    }
+}
+
+fn found_dialog(hwnd: HWND) {
+    post(HWND(TARGET.load(Ordering::SeqCst) as *mut _), WM_APP_DIALOG, 0, hwnd.0 as isize);
+    crate::dialogbar::on_foreground(hwnd);
+}
+
+/// `TIMER_RECHECK`: is the pending window a file dialog by now? (Up to 3 s,
+/// while it keeps the foreground.)
+pub fn recheck() {
+    let target = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
+    let pending = HWND(PENDING.load(Ordering::SeqCst) as *mut _);
+    // SAFETY: plain query.
+    let still_front = !pending.0.is_null() && unsafe { GetForegroundWindow() } == pending;
+    let n = ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+    let stop = |found: bool| {
+        PENDING.store(0, Ordering::SeqCst);
+        // SAFETY: our own timer.
+        unsafe {
+            let _ = KillTimer(target, TIMER_RECHECK);
+        }
+        if found {
+            found_dialog(pending);
+        }
+    };
+    if !still_front {
+        stop(false);
+    } else if shellwin::classify(pending).is_dialog() {
+        stop(true);
+    } else if n >= 30 {
+        stop(false);
+    }
 }
 
 pub fn install(target: HWND) -> HWINEVENTHOOK {

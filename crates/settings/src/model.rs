@@ -279,6 +279,9 @@ pub struct QuickSwitchSettings {
     /// A search bar with favorites / history under every file dialog
     /// (the reference's file-dialog search bar).
     pub dialog_bar: bool,
+    /// Double-click empty space in a folder (Explorer, file dialogs): the
+    /// Listary menu (search, favorites, history, open folders).
+    pub double_click_menu: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,7 +405,7 @@ impl Default for IndexSettings {
 
 impl Default for QuickSwitchSettings {
     fn default() -> Self {
-        QuickSwitchSettings { enabled: true, auto_switch: true, type_to_search: true, dialog_bar: true }
+        QuickSwitchSettings { enabled: true, auto_switch: true, type_to_search: true, dialog_bar: true, double_click_menu: true }
     }
 }
 

@@ -193,6 +193,29 @@ pub fn run() -> bool {
             }
         }
 
+        // 2b. Double-click menu: empty space vs an item of the dialog's list.
+        let view = shellwin::find_descendant(dlg, "SHELLDLL_DefView").and_then(|v| shellwin::find_descendant(v, "DirectUIHWND"));
+        if let Some(view) = view {
+            // Hit tests go by screen position: the dialog must be on top.
+            crate::app::force_foreground(dlg);
+            pump_for(Duration::from_millis(300));
+            let r = rect(view);
+            // Below the two entries of the test folder: empty space.
+            let (bx, by) = ((r.left + r.right) / 2, r.bottom - (r.bottom - r.top) / 3);
+            // SAFETY: plain query.
+            rep.note(&format!("dialog in the foreground: {}", unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == dlg));
+            // SAFETY: plain query.
+            let under = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x: bx, y: by }) };
+            let blank = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::is_blank_at(a, bx, by));
+            let ct = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::control_type_at(a, bx, by));
+            rep.check(crate::mouse::is_item_view(under) && blank == Some(true), &format!("empty space of the file list counts as blank ({blank:?}, control type {ct:?})"));
+            let key = dlg.0 as isize;
+            let item = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::first_item_center(a, key).and_then(|(x, y)| crate::uia::is_blank_at(a, x, y).map(|b| (x, y, b))));
+            rep.check(item.is_some_and(|(_, _, b)| !b), &format!("an item of the file list does not ({item:?})"));
+        } else {
+            rep.check(false, "file list (DirectUIHWND) found in the dialog");
+        }
+
         // 3. Folder delivery (what the ★ / 🕒 / 📂 menus do).
         pump_for(Duration::from_millis(800)); // let any other Quick Switch settle first
         let moved = crate::dialogbar::deliver(&shared, dlg, &sub_s, true);

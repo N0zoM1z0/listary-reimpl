@@ -75,22 +75,55 @@ pub struct Layout {
     pub row_h: f32,
     pub footer_h: f32,
     pub icon: f32,
+    /// Compact search bar: the query line at the bottom, results above it
+    /// (the reference's one-line bar in file managers), no footer.
+    pub flip: bool,
+    input_font: f32,
 }
 
 impl Layout {
     pub fn new(scale: f32) -> Layout {
-        Layout { scale, width: 680.0 * scale, pad: 8.0 * scale, input_h: 58.0 * scale, row_h: 52.0 * scale, footer_h: 34.0 * scale, icon: 32.0 * scale }
+        Layout {
+            scale,
+            width: 680.0 * scale,
+            pad: 8.0 * scale,
+            input_h: 58.0 * scale,
+            row_h: 52.0 * scale,
+            footer_h: 34.0 * scale,
+            icon: 32.0 * scale,
+            flip: false,
+            input_font: 20.0 * scale,
+        }
+    }
+
+    /// The one-line search bar opened by typing in a folder.
+    pub fn compact(scale: f32) -> Layout {
+        Layout {
+            scale,
+            width: 460.0 * scale,
+            pad: 6.0 * scale,
+            input_h: 42.0 * scale,
+            row_h: 48.0 * scale,
+            footer_h: 0.0,
+            icon: 28.0 * scale,
+            flip: true,
+            input_font: 16.0 * scale,
+        }
     }
     /// Gap between the divider and the first row (and after the last).
     fn gap(&self) -> f32 {
         6.0 * self.scale
     }
     pub fn list_top(&self) -> f32 {
-        self.input_h + self.gap()
+        if self.flip { self.gap() } else { self.input_h + self.gap() }
     }
     pub fn height(&self, rows: usize) -> f32 {
         let list = if rows > 0 { rows as f32 * self.row_h + self.gap() * 2.0 } else { 0.0 };
         self.input_h + list + self.footer_h
+    }
+    /// Top of the query line for a window showing `rows` rows.
+    pub fn input_top(&self, rows: usize) -> f32 {
+        if self.flip { self.height(rows) - self.input_h } else { 0.0 }
     }
     /// Row index under a client-area y coordinate.
     pub fn row_at(&self, y: f32) -> Option<usize> {
@@ -99,16 +132,17 @@ impl Layout {
     }
     /// Left edge of the query text (after the search glyph).
     pub fn input_text_left(&self) -> f32 {
-        52.0 * self.scale
+        if self.flip { 40.0 * self.scale } else { 52.0 * self.scale }
     }
     /// Rows of the action list are single-line.
     pub fn with_compact_rows(mut self, compact: bool) -> Layout {
-        self.row_h = if compact { 40.0 } else { 52.0 } * self.scale;
+        let normal = if self.flip { 48.0 } else { 52.0 };
+        self.row_h = if compact { 40.0 } else { normal } * self.scale;
         self
     }
     /// Height of the query font (the edit control's font, in pixels).
     pub fn input_font_px(&self) -> f32 {
-        20.0 * self.scale
+        self.input_font
     }
 }
 
@@ -252,11 +286,13 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
         }
 
         // Query area: search glyph, (offscreen) query text, divider.
-        draw_text(GLYPH_SEARCH, &fonts.glyph, rect(16.0 * s, 0.0, 40.0 * s, lay.input_h), &sub);
+        let it = lay.input_top(f.visible_rows.max(rows));
+        let glyph_x = if lay.flip { 10.0 * s } else { 16.0 * s };
+        draw_text(GLYPH_SEARCH, &fonts.glyph, rect(glyph_x, it, glyph_x + 24.0 * s, it + lay.input_h), &sub);
         let mut qx = lay.input_text_left();
         if let Some(label) = f.chip {
             let w = chip_width(fonts, label, s);
-            let (ch, cy) = (30.0 * s, lay.input_h / 2.0);
+            let (ch, cy) = (30.0 * s, it + lay.input_h / 2.0);
             let r = rect(qx, cy - ch / 2.0, qx + w, cy + ch / 2.0);
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0 * s, radiusY: 6.0 * s }, &sel);
             draw_text(&chip_text(label), &fonts.chip, rect(r.left + 10.0 * s, r.top, r.right - 6.0 * s, r.bottom), &accent);
@@ -265,10 +301,16 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
         if let Some(q) = f.query {
             let hint = if f.chip.is_some() { "Search actions…" } else { "Search apps, files, folders, web…" };
             let (t, b) = if q.is_empty() { (hint, &sub) } else { (q, &text) };
-            draw_text(t, &fonts.input, rect(qx, 0.0, lay.width - 16.0 * s, lay.input_h), b);
+            draw_text(t, &fonts.input, rect(qx, it, lay.width - 16.0 * s, it + lay.input_h), b);
         }
         let line = |y: f32| rt.FillRectangle(&rect(0.0, y, lay.width, y + s.max(1.0)), &border);
-        line(lay.input_h - s.max(1.0));
+        if lay.flip {
+            if rows > 0 {
+                line(it); // results above the query line
+            }
+        } else {
+            line(lay.input_h - s.max(1.0));
+        }
 
         // Rows.
         let radius = 8.0 * s;
@@ -354,13 +396,15 @@ pub fn draw(rt: &ID2D1RenderTarget, fonts: &Fonts, lay: &Layout, f: &Frame<'_>, 
         }
 
         // Footer: divider, status left, key hints right.
-        let fy = h - lay.footer_h;
-        if rows > 0 {
-            line(fy); // (with no rows the query divider already separates)
+        if lay.footer_h > 0.0 {
+            let fy = h - lay.footer_h;
+            if rows > 0 {
+                line(fy); // (with no rows the query divider already separates)
+            }
+            let fr = rect(16.0 * s, fy, lay.width - 16.0 * s, h);
+            draw_text(f.footer.0, &fonts.footer, fr, &sub);
+            draw_text(f.footer.1, &fonts.footer_right, fr, &badge);
         }
-        let fr = rect(16.0 * s, fy, lay.width - 16.0 * s, h);
-        draw_text(f.footer.0, &fonts.footer, fr, &sub);
-        draw_text(f.footer.1, &fonts.footer_right, fr, &badge);
     }
     Ok(())
 }

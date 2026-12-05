@@ -152,6 +152,9 @@ pub struct App {
     last_paint_us: u64,
     /// Shell context-menu handlers were loaded ahead of the first →.
     shell_warmed: bool,
+    /// One-line search bar mode (typing in a folder, the dialog bar): the
+    /// window's bottom-right corner stays at this point; results open above.
+    compact: Option<POINT>,
 }
 
 /// The launcher while it lists actions for one item.
@@ -189,10 +192,15 @@ pub fn owns_window(hwnd: HWND) -> bool {
     }
 }
 
-/// The dialog search bar's search field: the launcher, bound to `dialog`
-/// (folder results move the dialog, file results are put into it).
-pub fn show_for_dialog(dialog: HWND) {
-    with_app(|a| a.show(dialog, Some("")));
+/// The dialog search bar's search field: the one-line search over it,
+/// bound to `dialog` (folder results move the dialog, files go into it).
+pub fn show_for_dialog(dialog: HWND, field: RECT) {
+    with_app(|a| a.show_compact(dialog, "", Some(field)));
+}
+
+/// The one-line search over a folder window (double-click menu → Search).
+pub fn show_compact_over(target: HWND) {
+    with_app(|a| a.show_compact(target, "", None));
 }
 
 /// Run `f` with the app state unless it is already borrowed (re-entrant
@@ -245,7 +253,10 @@ impl App {
     }
 
     fn visible_rows(&self) -> usize {
-        let max = self.shared.settings.read().unwrap().appearance.max_visible_results.max(3) as usize;
+        let mut max = self.shared.settings.read().unwrap().appearance.max_visible_results.max(3) as usize;
+        if self.compact.is_some() {
+            max = max.min(7);
+        }
         self.items.len().min(max)
     }
 
@@ -264,7 +275,8 @@ impl App {
     fn relayout(&mut self) {
         let scale = self.scale();
         if (scale - self.lay.scale).abs() > 0.01 {
-            self.lay = Layout::new(scale).with_compact_rows(self.actions.is_some());
+            let base = if self.compact.is_some() { Layout::compact(scale) } else { Layout::new(scale) };
+            self.lay = base.with_compact_rows(self.actions.is_some());
             if let Ok(f) = Fonts::new(scale) {
                 self.fonts = f;
             }
@@ -277,13 +289,21 @@ impl App {
         unsafe {
             // WM_SIZE arrives while the app state is borrowed (with_app
             // fails there), so the render target is resized right here.
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            match self.compact {
+                // Grow upwards from the anchored bottom-right corner.
+                Some(a) => {
+                    let _ = SetWindowPos(self.hwnd, None, a.x - w, a.y - h, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                None => {
+                    let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             crate::util::trace("relayout: window resized", t);
             // The edit control sits after the search glyph, centred in the query area.
             let fh = (self.lay.input_font_px() * 1.4) as i32;
             let chip = self.actions.as_ref().map_or(0.0, |m| render::chip_width(&self.fonts, &m.target.title, self.lay.scale) + 10.0 * self.lay.scale);
             let x = (self.lay.input_text_left() + chip) as i32;
-            let y = ((self.lay.input_h - fh as f32) / 2.0) as i32;
+            let y = (self.lay.input_top(self.visible_rows()) + (self.lay.input_h - fh as f32) / 2.0) as i32;
             let _ = MoveWindow(self.edit, x, y, w - x - (16.0 * self.lay.scale) as i32, fh, true);
             crate::util::trace("relayout: edit moved", t);
         }
@@ -357,6 +377,9 @@ impl App {
         self.items = r.items;
         self.total_files = r.total_files;
         self.shown = g;
+        if self.compact.is_some() && self.last_query.trim().is_empty() {
+            self.items.clear(); // just the query line until something is typed
+        }
         let rows = self.visible_rows();
         self.icons.prefetch(&self.items[..rows.min(self.items.len())]);
         self.selected = 0;
@@ -607,6 +630,24 @@ impl App {
 
     fn position_and_show(&mut self, over: HWND) {
         self.relayout();
+        if self.compact.is_some() {
+            // relayout placed it already.
+            // SAFETY: showing / activating our own window.
+            unsafe {
+                if self.hidden {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                } else {
+                    let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
+                    force_foreground(self.hwnd);
+                    let _ = SetFocus(self.edit);
+                }
+            }
+            self.visible = true;
+            if !self.hidden {
+                hotkey::suspend(true);
+            }
+            return;
+        }
         let w = self.lay.width as i32;
         // SAFETY: plain queries and window placement.
         unsafe {
@@ -677,9 +718,43 @@ impl App {
         }
     }
 
+    /// The one-line search bar over `target` (Explorer, a file dialog):
+    /// bottom-right inside the window, or covering `anchor` (the dialog
+    /// bar's search field). Results open above it; folder results go to
+    /// `target`, files picked over a dialog go into it.
+    pub fn show_compact(&mut self, target: HWND, initial: &str, anchor: Option<RECT>) {
+        if self.visible {
+            self.hide();
+        }
+        let scale = self.scale();
+        let corner = match anchor {
+            Some(r) => POINT { x: r.right, y: r.bottom },
+            None => {
+                let r = crate::dialogbar::frame(target).unwrap_or_default();
+                let m = (12.0 * scale) as i32;
+                POINT { x: r.right - m, y: r.bottom - m }
+            }
+        };
+        self.compact = Some(corner);
+        self.lay = Layout::compact(scale);
+        self.make_edit_font();
+        self.set_cue("Search…");
+        self.context = target;
+        self.context_folder = shellwin::current_folder(target);
+        self.apply_theme();
+        self.set_query(initial);
+        self.request();
+        self.position_and_show(target);
+    }
+
     pub fn hide(&mut self) {
         if !self.visible {
             return;
+        }
+        if self.compact.take().is_some() {
+            self.lay = Layout::new(self.scale());
+            self.make_edit_font();
+            self.set_cue("Search apps, files, folders, web…");
         }
         self.exit_actions();
         // SAFETY: hiding our own window.
@@ -978,7 +1053,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             None
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_WARM_SHELL {
+            if wparam.0 == quickswitch::TIMER_RECHECK {
+                quickswitch::recheck();
+            } else if wparam.0 == TIMER_WARM_SHELL {
                 with_app(|a| a.warm_shell());
             } else {
                 with_app(|a| a.invalidate());
@@ -1023,6 +1100,14 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             })
             .flatten();
             finish(hwnd, todo);
+            Some(LRESULT(0))
+        }
+        crate::mouse::WM_APP_ITEMCLICK => {
+            crate::mouse::on_click(wparam, lparam);
+            Some(LRESULT(0))
+        }
+        crate::mouse::WM_APP_HIT => {
+            crate::mouse::on_hit(wparam, lparam);
             Some(LRESULT(0))
         }
         WM_APP_ICONS => {
@@ -1078,9 +1163,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(LRESULT(0))
         }
         WM_APP_TYPE_TO_SEARCH => {
-            let ch = char::from_u32(wparam.0 as u32).map(|c| c.to_string());
+            let ch = char::from_u32(wparam.0 as u32).map(|c| c.to_string()).unwrap_or_default();
             let over = HWND(lparam.0 as *mut _);
-            with_app(|a| a.show(over, ch.as_deref()));
+            with_app(|a| a.show_compact(over, &ch, None));
             Some(LRESULT(0))
         }
         WM_APP_QUICK_SWITCH => {
@@ -1232,6 +1317,7 @@ impl App {
         if !(s.quick_switch.enabled && s.quick_switch.dialog_bar) {
             crate::dialogbar::detach();
         }
+        crate::mouse::set_enabled(s.quick_switch.enabled && s.quick_switch.double_click_menu);
         hotkey::reconfigure(&hotkey_config(&s));
         register_hotkeys(self.hwnd, &s);
         self.apply_theme();
@@ -1281,6 +1367,10 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--dialog-fixture") {
         let folder = args.get(i + 1).cloned().unwrap_or_default();
         std::process::exit(crate::selftest_dialog::fixture(&folder));
+    }
+    if args.iter().any(|a| a == "--selftest-browser") {
+        let ok = crate::selftest_browser::run();
+        std::process::exit(if ok { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--selftest-dialog") {
         let ok = crate::selftest_dialog::run();
@@ -1334,6 +1424,8 @@ pub fn run() -> windows::core::Result<()> {
     let _hook = hotkey::install(hwnd, &hotkey_config(&settings))?;
     register_hotkeys(hwnd, &settings);
     let _qs_hook = quickswitch::install(hwnd);
+    let _mouse_hook = crate::mouse::install(hwnd);
+    crate::mouse::set_enabled(settings.quick_switch.enabled && settings.quick_switch.double_click_menu);
     if args.iter().any(|a| a == "--show") {
         post(hwnd, WM_APP_SHOW, 0, 0);
     }
@@ -1444,6 +1536,7 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
         actions: None,
         last_paint_us: 0,
         shell_warmed: false,
+        compact: None,
     };
     app.lay = Layout::new(app.scale());
     app.fonts = Fonts::new(app.lay.scale)?;
@@ -1476,6 +1569,7 @@ fn screenshot_launcher(args: &[String], at: usize) -> windows::core::Result<()> 
     let shared = Arc::new(Shared::new(index, settings, history, scratch));
     let hwnd = create_launcher(shared, true)?;
     let query = arg("--query").unwrap_or_default();
+    let compact = args.iter().any(|a| a == "--compact");
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     if args.iter().any(|a| a == "--no-shell-warm") {
         with_app(|a| a.shell_warmed = true);
@@ -1484,7 +1578,13 @@ fn screenshot_launcher(args: &[String], at: usize) -> windows::core::Result<()> 
     post(hwnd, WM_APP_WARM, 0, 0);
     crate::util::pump_for(std::time::Duration::from_millis(1500));
     let t0 = std::time::Instant::now();
-    with_app(|a| a.show(HWND::default(), Some(&query)));
+    if compact {
+        // As if typed in a folder window: bottom-right corner at a fixed point.
+        let field = RECT { left: 200, top: 860, right: 900, bottom: 900 };
+        with_app(|a| a.show_compact(HWND::default(), &query, Some(field)));
+    } else {
+        with_app(|a| a.show(HWND::default(), Some(&query)));
+    }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while with_app(|a| a.shown != a.generation).unwrap_or(false) && std::time::Instant::now() < end {
         crate::util::pump_for(std::time::Duration::from_millis(5));

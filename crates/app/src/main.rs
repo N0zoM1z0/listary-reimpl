@@ -33,6 +33,8 @@ mod icons;
 #[cfg(windows)]
 mod indexer;
 #[cfg(windows)]
+mod mouse;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod quickswitch;
@@ -44,6 +46,8 @@ mod screenshot;
 mod searchwin;
 #[cfg(windows)]
 mod selftest;
+#[cfg(windows)]
+mod selftest_browser;
 #[cfg(windows)]
 mod selftest_dialog;
 #[cfg(windows)]

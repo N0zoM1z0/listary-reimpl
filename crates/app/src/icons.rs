@@ -61,16 +61,27 @@ struct Shell {
     by_index: HashMap<i32, Option<IWICBitmap>>,
 }
 
+/// Threads must not initialise the system image list at the same time
+/// (the loser gets no list).
+static INIT: Mutex<()> = Mutex::new(());
+
+fn image_list() -> Option<IImageList> {
+    let _guard = INIT.lock().unwrap();
+    // SAFETY: plain query of the shared system image list.
+    unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok() }
+}
+
 impl Shell {
     fn new() -> Shell {
         // SAFETY: COM is initialised on the calling thread.
         let wic = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
-        // SAFETY: plain query of the shared system image list.
-        let list = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE as i32).ok() };
-        Shell { wic, list, by_index: HashMap::new() }
+        Shell { wic, list: image_list(), by_index: HashMap::new() }
     }
 
     fn load(&mut self, l: &Lookup) -> Option<IWICBitmap> {
+        if self.list.is_none() {
+            self.list = image_list();
+        }
         let q = WStr::new(&l.query);
         let mut sfi = SHFILEINFOW::default();
         // SAFETY: sfi is sized as declared.
@@ -81,7 +92,9 @@ impl Shell {
             return b.clone();
         }
         let b = self.bitmap(sfi.iIcon);
-        self.by_index.insert(sfi.iIcon, b.clone());
+        if b.is_some() {
+            self.by_index.insert(sfi.iIcon, b.clone()); // failures are retried next time
+        }
         b
     }
 

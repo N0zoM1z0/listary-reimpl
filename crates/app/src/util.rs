@@ -72,3 +72,11 @@ pub fn trace(what: &str, since: std::time::Instant) {
         eprintln!("[trace] {what}: {:.1} ms", since.elapsed().as_secs_f64() * 1e3);
     }
 }
+
+/// A window's title.
+pub fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: buffer sized as passed.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}

@@ -180,7 +180,7 @@ unsafe extern "system" fn on_location(_hook: HWINEVENTHOOK, _event: u32, hwnd: H
 }
 
 /// Visible bounds of a window (without the invisible resize borders).
-fn frame(hwnd: HWND) -> Option<RECT> {
+pub fn frame(hwnd: HWND) -> Option<RECT> {
     let mut r = RECT::default();
     // SAFETY: plain queries into a local RECT.
     unsafe {
@@ -488,9 +488,11 @@ fn show_menu(part: Part) {
 
 /// The search field was clicked: the launcher, bound to the dialog.
 pub fn open_search() {
-    let Some(dialog) = with_bar(|b| b.dialog) else { return };
+    let Some((dialog, field)) = with_bar(|b| (b.dialog, b.screen_rect(Part::Search))) else { return };
     if !dialog.0.is_null() {
-        crate::app::show_for_dialog(dialog);
+        // Cover the bar exactly: same right / bottom edge.
+        let bar = with_bar(|b| frame(b.hwnd)).flatten().unwrap_or(field);
+        crate::app::show_for_dialog(dialog, bar);
     }
 }
 

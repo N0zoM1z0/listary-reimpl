@@ -133,3 +133,35 @@ pub fn focus(e: &IUIAutomationElement) -> bool {
     // SAFETY: plain UIA call.
     unsafe { e.SetFocus().is_ok() }
 }
+
+/// Whether the point is empty space of a list (not an item, header, group
+/// title or rename box): the element there is the list / pane itself.
+pub fn is_blank_at(a: &IUIAutomation, x: i32, y: i32) -> Option<bool> {
+    // SAFETY: plain UIA queries.
+    unsafe {
+        let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
+        let t = e.CurrentControlType().ok()?;
+        Some(t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId)
+    }
+}
+
+/// Centre of the first list item under `hwnd` (self-tests).
+pub fn first_item_center(a: &IUIAutomation, hwnd: isize) -> Option<(i32, i32)> {
+    let root = element(a, hwnd)?;
+    // SAFETY: plain UIA queries.
+    unsafe {
+        let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
+        let item = root.FindFirst(TreeScope_Descendants, &c).ok()?;
+        let r = item.CurrentBoundingRectangle().ok()?;
+        Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+    }
+}
+
+/// Control type id and class name at a screen point (diagnostics).
+pub fn control_type_at(a: &IUIAutomation, x: i32, y: i32) -> Option<(i32, String)> {
+    // SAFETY: plain UIA queries.
+    unsafe {
+        let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
+        Some((e.CurrentControlType().ok()?.0, class_name(&e)))
+    }
+}
