@@ -14,6 +14,7 @@ pub const CMD_REBUILD: u32 = 1003;
 pub const CMD_IMPORT: u32 = 1004;
 pub const CMD_SETTINGS_FILE: u32 = 1005;
 pub const CMD_EXIT: u32 = 1006;
+pub const CMD_SEARCH_WINDOW: u32 = 1007;
 
 fn icon() -> HICON {
     // SAFETY: resource 1 is the app icon when the resource script was
@@ -66,6 +67,7 @@ pub fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_STRING, id as usize, t.pcwstr());
         };
         item(CMD_SHOW, "Show launcher");
+        item(CMD_SEARCH_WINDOW, "Search window");
         item(CMD_OPTIONS, "Options…");
         item(CMD_SETTINGS_FILE, "Open settings file");
         item(CMD_IMPORT, "Import Listary settings");
@@ -83,6 +85,11 @@ pub fn on_command(hwnd: HWND, id: u32) {
     match id {
         CMD_SHOW => {
             with_app(|a| a.show(HWND::default(), None));
+        }
+        CMD_SEARCH_WINDOW => {
+            if let Some(shared) = with_app(|a| a.shared.clone()) {
+                crate::searchwin::show(&shared, None);
+            }
         }
         CMD_OPTIONS => open_options(hwnd),
         CMD_REBUILD => {

@@ -101,6 +101,14 @@ pub fn run(query: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut File
     apps(trimmed, ctx, &mut items);
     favorites(trimmed, ctx, &mut items);
     let total_files = files(trimmed, ctx, cancel, cache, &mut items);
+    let shown = items.iter().filter(|i| matches!(i.kind, Kind::File | Kind::Folder)).count();
+    if total_files > shown {
+        // The reference's "More results for …": every match, in the search window.
+        let mut it = Item::new(Kind::Command, format!("Show all {total_files} results"), "in the search window   ·   or press the launcher hotkey again", "");
+        it.builtin = Some("search_window".into());
+        it.args = query.trim().to_string();
+        items.push(it);
+    }
     Results { items, total_files }
 }
 
@@ -206,10 +214,12 @@ fn recent(ctx: &Context<'_>, out: &mut Vec<Item>) {
     }
 }
 
-/// File search with filters (`doc: x`), folder parts and the history boost.
-fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache, out: &mut Vec<Item>) -> usize {
+/// Search parameters for a file query: name part, folder parts (`a\\ b\\ x`),
+/// drive roots (`c:\\ x`) and filter keywords (`doc: x`). `None` when there
+/// is nothing to search for.
+pub fn file_params(q: &str, settings: &Settings, now: u64) -> Option<SearchParams> {
     let parsed = parse(q);
-    let s = &ctx.settings.search;
+    let s = &settings.search;
     let kind = if s.fuzzy { MatcherKind::Fuzzy } else { MatcherKind::Keyword };
     let mut params = SearchParams {
         query: parsed.name_query.clone(),
@@ -222,24 +232,46 @@ fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache,
     if let Some(d) = &parsed.drive_root {
         params.only_in_paths.push(d.trim_end_matches('\\').to_string());
     }
-    for f in parsed.filters.iter().filter_map(|k| ctx.settings.filter(k)) {
-        params.search_files &= f.search_for_files;
-        params.search_folders &= f.search_for_folders;
-        if !f.extensions.is_empty() {
-            params.extensions = f.extensions.split(';').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
-        }
-        params.only_in_paths.extend(f.search_in_folders.split(';').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string));
-        if !f.extra_query.is_empty() {
-            params.query = format!("{} {}", f.extra_query, params.query).trim().to_string();
-        }
-        if let Some(days) = f.modified_within_days {
-            let now = ctx.now.min(u32::MAX as u64) as u32;
-            params.modified_range = Some((now.saturating_sub(days.saturating_mul(86_400)), u32::MAX));
-        }
+    for f in parsed.filters.iter().filter_map(|k| settings.filter(k)) {
+        apply_filter(&mut params, f, now);
     }
     if params.query.trim().is_empty() && params.folder_parts.is_empty() && parsed.filters.is_empty() {
-        return 0;
+        return None;
     }
+    Some(params)
+}
+
+/// Narrow `params` by a search filter (kind, extensions, folders, extra query, age).
+pub fn apply_filter(params: &mut SearchParams, f: &lr_settings::model::SearchFilter, now: u64) {
+    params.search_files &= f.search_for_files;
+    params.search_folders &= f.search_for_folders;
+    if !f.extensions.is_empty() {
+        params.extensions = f.extensions.split(';').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
+    }
+    params.only_in_paths.extend(f.search_in_folders.split(';').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string));
+    if !f.extra_query.is_empty() {
+        params.query = format!("{} {}", f.extra_query, params.query).trim().to_string();
+    }
+    if let Some(days) = f.modified_within_days {
+        restrict_age(params, days, now);
+    }
+}
+
+/// Keep only entries modified within the last `days` days.
+pub fn restrict_age(params: &mut SearchParams, days: u32, now: u64) {
+    let now = now.min(u32::MAX as u64) as u32;
+    let from = now.saturating_sub(days.saturating_mul(86_400));
+    params.modified_range = Some(match params.modified_range {
+        Some((a, b)) => (a.max(from), b),
+        None => (from, u32::MAX),
+    });
+}
+
+/// File search with filters (`doc: x`), folder parts and the history boost.
+fn files(q: &str, ctx: &Context<'_>, cancel: &AtomicBool, cache: &mut FileCache, out: &mut Vec<Item>) -> usize {
+    let s = &ctx.settings.search;
+    let Some(params) = file_params(q, ctx.settings, ctx.now) else { return 0 };
+    let kind = params.kind;
     // Plain name queries can refine the previous keystroke's matches.
     let plain = params.folder_parts.is_empty() && params.only_in_paths.is_empty() && params.extensions.is_empty() && params.modified_range.is_none();
     let flags = (params.search_files, params.search_folders, params.include_low_priority);

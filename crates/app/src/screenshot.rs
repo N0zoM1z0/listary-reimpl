@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
-use windows::core::{Error, HSTRING, Result};
+use windows::core::{Error, HSTRING, Interface, Result};
 
 fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
@@ -76,8 +76,18 @@ pub fn run(args: &[String], at: usize) -> Result<()> {
         render::draw(&rt, &fonts, &lay, &frame, &mut icons)?;
         rt.EndDraw(None, None)?;
 
+        save_png(&wic, &bitmap.cast()?, w, h, out)?;
+    }
+    Ok(())
+}
+
+
+/// Encode a WIC bitmap source as PNG.
+fn save_png(wic: &IWICImagingFactory, source: &IWICBitmapSource, w: u32, h: u32, out: &str) -> Result<()> {
+    // SAFETY: COM objects created and used locally on this thread.
+    unsafe {
         let stream: IWICStream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(out.as_str()), 0x4000_0000 /* GENERIC_WRITE */)?;
+        stream.InitializeFromFilename(&HSTRING::from(out), 0x4000_0000 /* GENERIC_WRITE */)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
         encoder.Initialize(&windows::core::Interface::cast::<IStream>(&stream)?, WICBitmapEncoderNoCache)?;
         let mut frame_enc: Option<IWICBitmapFrameEncode> = None;
@@ -87,9 +97,35 @@ pub fn run(args: &[String], at: usize) -> Result<()> {
         frame_enc.SetSize(w, h)?;
         let mut fmt = GUID_WICPixelFormat32bppPBGRA;
         frame_enc.SetPixelFormat(&mut fmt)?;
-        frame_enc.WriteSource(&bitmap, std::ptr::null())?;
+        frame_enc.WriteSource(source, std::ptr::null())?;
         frame_enc.Commit()?;
-        encoder.Commit()?;
+        encoder.Commit()
     }
-    Ok(())
+}
+
+/// Write the client area of `hwnd` (even when it is offscreen) to a PNG.
+pub fn capture_window(hwnd: windows::Win32::Foundation::HWND, out: &str) -> Result<()> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    // SAFETY: GDI objects created, used and released here; COM as above.
+    unsafe {
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc)?;
+        let (w, h) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        let _ = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(1 | 2));
+        SelectObject(mem, old);
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bitmap = wic.CreateBitmapFromHBITMAP(bmp, None, WICBitmapIgnoreAlpha);
+        let _ = DeleteObject(bmp);
+        save_png(&wic, &bitmap?.cast()?, w as u32, h as u32, out)
+    }
 }

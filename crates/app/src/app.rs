@@ -60,6 +60,20 @@ pub struct Shared {
     cancel: AtomicBool,
 }
 
+impl Shared {
+    pub fn new(index: Arc<IndexService>, settings: Settings, history: History, store: Store) -> Shared {
+        Shared {
+            index,
+            settings: RwLock::new(settings),
+            history: Mutex::new(history),
+            store,
+            results: Mutex::new(None),
+            latest: AtomicU64::new(0),
+            cancel: AtomicBool::new(false),
+        }
+    }
+}
+
 fn worker(shared: Arc<Shared>, rx: Receiver<Request>, hwnd: isize) {
     let mut cache = items::FileCache::default();
     while let Ok(mut req) = rx.recv() {
@@ -150,7 +164,7 @@ fn system_dark_mode() -> bool {
     ok.is_ok() && v == 0
 }
 
-fn palette_for(theme: Theme) -> Palette {
+pub fn palette_for(theme: Theme) -> Palette {
     match theme {
         Theme::Dark => DARK,
         Theme::Light => LIGHT,
@@ -164,7 +178,7 @@ fn palette_for(theme: Theme) -> Palette {
     }
 }
 
-fn colorref(rgb: u32) -> COLORREF {
+pub fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
 }
 
@@ -470,7 +484,7 @@ impl App {
 
 /// Bring our window to the foreground even though a hook (not a click)
 /// triggered it: attach to the foreground thread's input queue briefly.
-fn force_foreground(hwnd: HWND) {
+pub fn force_foreground(hwnd: HWND) {
     // SAFETY: standard AttachThreadInput dance, detached right after.
     unsafe {
         let fg = GetForegroundWindow();
@@ -537,6 +551,11 @@ fn builtin(hwnd: HWND, action: &str, arg: &str, context: HWND) {
     match action {
         "options" => post(hwnd, WM_COMMAND, tray::CMD_OPTIONS as usize, 0),
         "rebuild" => post(hwnd, WM_COMMAND, tray::CMD_REBUILD as usize, 0),
+        "search_window" => {
+            if let Some(shared) = with_app(|a| a.shared.clone()) {
+                crate::searchwin::show(&shared, Some(arg));
+            }
+        }
         "mkdir" | "touch" | "parent" => {
             let folder = shellwin::current_folder(context);
             let Some(folder) = folder else { return };
@@ -727,8 +746,32 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             with_app(|a| a.take_results(wparam.0 as u64));
             Some(LRESULT(0))
         }
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_FILE_SEARCH => {
+            if let Some(shared) = with_app(|a| {
+                a.hide();
+                a.shared.clone()
+            }) {
+                crate::searchwin::show(&shared, None);
+            }
+            Some(LRESULT(0))
+        }
         WM_APP_SHOW | WM_HOTKEY => {
-            with_app(|a| a.toggle());
+            // Pressing the launcher hotkey again with a query moves it to the search window.
+            let moved = with_app(|a| {
+                let again = a.shared.settings.read().unwrap().hotkeys.again_opens_search_window;
+                let q = a.query_text();
+                if a.visible && again && !q.trim().is_empty() {
+                    a.hide();
+                    Some((a.shared.clone(), q))
+                } else {
+                    a.toggle();
+                    None
+                }
+            })
+            .flatten();
+            if let Some((shared, q)) = moved {
+                crate::searchwin::show(&shared, Some(&q));
+            }
             Some(LRESULT(0))
         }
         WM_APP_TYPE_TO_SEARCH => {
@@ -893,8 +936,13 @@ pub fn run() -> windows::core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Drag and drop out of the search window needs OLE on this thread.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--screenshot-search") {
+        return crate::searchwin::screenshot(&args, i);
+    }
     if let Some(i) = args.iter().position(|a| a == "--screenshot") {
         return crate::screenshot::run(&args, i);
     }
@@ -929,15 +977,7 @@ pub fn run() -> windows::core::Result<()> {
     lr_matcher::warm_up();
     shellwin::set_integrations(settings.integrations.clone());
     let index = IndexService::start(store.clone(), settings.clone());
-    let shared = Arc::new(Shared {
-        index,
-        settings: RwLock::new(settings.clone()),
-        history: Mutex::new(history),
-        store,
-        results: Mutex::new(None),
-        latest: AtomicU64::new(0),
-        cancel: AtomicBool::new(false),
-    });
+    let shared = Arc::new(Shared::new(index, settings.clone(), history, store));
 
     // SAFETY: window class registration and creation for this module's procs.
     let (hwnd, edit) = unsafe {

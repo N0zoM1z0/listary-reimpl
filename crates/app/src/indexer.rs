@@ -48,6 +48,21 @@ impl IndexService {
         svc
     }
 
+    /// A static service over a loaded table (no background threads): used by
+    /// the offscreen checks.
+    pub fn from_table(store: Store, table: FileTable, status: String) -> Arc<IndexService> {
+        Arc::new(IndexService {
+            files: RwLock::new(table),
+            apps: RwLock::new(FileTable::new()),
+            status: Mutex::new(status),
+            generation: AtomicU64::new(1),
+            volumes: Mutex::new(Vec::new()),
+            open_volumes: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            store,
+        })
+    }
+
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }

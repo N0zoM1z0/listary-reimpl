@@ -20,6 +20,85 @@ pub struct Settings {
     pub favorites: Vec<Favorite>,
     /// Third-party file managers Quick Switch and type-to-search can drive.
     pub integrations: Vec<FileManagerIntegration>,
+    /// Built-in adapters for file apps without a command line (UI Automation / dialog controls).
+    pub file_apps: FileAppSettings,
+    pub search_window: SearchWindowSettings,
+}
+
+/// Built-in file-app adapters (the reference's `FileAppPlugins`), each can be turned off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAppSettings {
+    /// Files (files.community), via UI Automation.
+    pub files: bool,
+    /// OneCommander, via UI Automation.
+    pub one_commander: bool,
+    /// WPS Office's own file dialog, via UI Automation.
+    pub wps_file_dialog: bool,
+    /// WinRAR's "Extraction path and options" dialog.
+    pub winrar_extract_dialog: bool,
+    /// Explzh's extract / settings dialogs.
+    pub explzh: bool,
+}
+
+impl Default for FileAppSettings {
+    fn default() -> Self {
+        FileAppSettings { files: true, one_commander: true, wps_file_dialog: true, winrar_extract_dialog: true, explzh: true }
+    }
+}
+
+/// Standalone file search window (`FileSearchWindow` in the reference).
+/// Sizes are in pixels at 96 DPI; 0 means "default".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchWindowSettings {
+    pub width: u32,
+    pub height: u32,
+    pub show_preview: bool,
+    pub preview_width: u32,
+    pub sidebar_width: u32,
+    /// Column widths (`FileName`, `Path`, `DateModified`, `Size`); 0 = fit
+    /// the name and folder columns to the window.
+    pub columns: Vec<ColumnSetting>,
+    /// Keep matching while the index changes (re-run the query on index updates).
+    pub live_update: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnSetting {
+    pub id: String,
+    pub width: u32,
+}
+
+impl Default for SearchWindowSettings {
+    fn default() -> Self {
+        SearchWindowSettings {
+            width: 1180,
+            height: 700,
+            show_preview: true,
+            preview_width: 280,
+            sidebar_width: 170,
+            columns: ["FileName:0", "Path:0", "DateModified:135", "Size:80"]
+                .iter()
+                .map(|c| {
+                    let (id, w) = c.split_once(':').unwrap();
+                    ColumnSetting { id: id.into(), width: w.parse().unwrap() }
+                })
+                .collect(),
+            live_update: true,
+        }
+    }
+}
+
+impl SearchWindowSettings {
+    /// Width of column `id` (96 DPI), falling back to the default.
+    pub fn column_width(&self, id: &str) -> u32 {
+        self.columns
+            .iter()
+            .chain(SearchWindowSettings::default().columns.iter())
+            .find(|c| c.id == id)
+            .map_or(120, |c| c.width)
+    }
 }
 
 /// A file manager driven through its command line.
@@ -59,8 +138,12 @@ pub fn default_integrations() -> Vec<FileManagerIntegration> {
 pub struct Hotkeys {
     /// Main launcher hotkey: `"DoubleCtrl"` or a chord such as `"Alt+Space"`.
     pub show_launcher: String,
-    /// Optional second hotkey opening the launcher in file-search mode.
+    /// Global hotkey for the standalone search window (empty = none).
     pub show_file_search: String,
+    /// Pressing the launcher hotkey again while the launcher shows a query
+    /// moves that query to the search window (the reference's
+    /// `PressShowListaryHotkeyAgainBehavior = SwitchToFileSearch`).
+    pub again_opens_search_window: bool,
     /// Jump the active file dialog to the current Explorer folder.
     pub quick_switch: String,
     /// Ignore double Ctrl while a full-screen app is in the foreground.
@@ -233,6 +316,8 @@ impl Default for Settings {
             commands: default_commands(),
             favorites: Vec::new(),
             integrations: default_integrations(),
+            file_apps: FileAppSettings::default(),
+            search_window: SearchWindowSettings::default(),
         }
     }
 }
@@ -242,6 +327,7 @@ impl Default for Hotkeys {
         Hotkeys {
             show_launcher: "DoubleCtrl".into(),
             show_file_search: String::new(),
+            again_opens_search_window: true,
             quick_switch: "Ctrl+G".into(),
             disable_double_ctrl_in_fullscreen: true,
         }

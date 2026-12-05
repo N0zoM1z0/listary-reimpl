@@ -156,6 +156,23 @@ pub fn import_listary(settings_dir: &Path, settings: &mut Settings, history: &mu
                 settings.appearance.hide_when_losing_focus = b;
             }
         });
+        take("FileSearchWindow.ShowPreview", &mut |v| {
+            if let Some(b) = v.as_bool() {
+                settings.search_window.show_preview = b;
+            }
+        });
+        for (key, field) in [
+            ("FileSearchWindow.WindowWidth", 0usize),
+            ("FileSearchWindow.WindowHeight", 1),
+            ("FileSearchWindow.PreviewWidth", 2),
+            ("FileSearchWindow.SideBarWidth", 3),
+        ] {
+            take(key, &mut |v| {
+                let Some(n) = v.as_f64().filter(|n| *n >= 1.0 && *n < 10_000.0) else { return };
+                let w = &mut settings.search_window;
+                *[&mut w.width, &mut w.height, &mut w.preview_width, &mut w.sidebar_width][field] = n as u32;
+            });
+        }
         take("Appearance.Theme", &mut |v| {
             settings.appearance.theme = match v.as_str().or(v.as_i64().map(|i| if i == 1 { "Dark" } else { "Light" })) {
                 Some(s) if s.eq_ignore_ascii_case("dark") => Theme::Dark,
@@ -319,7 +336,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lr-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let prefs = r#"{
-          "Settings": { "Hotkey.ShowListary": "Ctrl+Alt+Space", "General.EnableAutoQuickSwitch": false, "Appearance.Theme": "Dark" },
+          "Settings": { "Hotkey.ShowListary": "Ctrl+Alt+Space", "General.EnableAutoQuickSwitch": false, "Appearance.Theme": "Dark", "FileSearchWindow.ShowPreview": false, "FileSearchWindow.WindowWidth": 1234.0 },
           "DiskSearch": {
             "SearchFilter": {
               "Deletions": ["d44bbf81-ec87-4dce-8451-eab928f1c0c8"],
@@ -342,6 +359,7 @@ mod tests {
         assert_eq!(s.hotkeys.show_launcher, "Ctrl+Alt+Space");
         assert!(!s.quick_switch.auto_switch);
         assert_eq!(s.appearance.theme, Theme::Dark);
+        assert_eq!((s.search_window.show_preview, s.search_window.width), (false, 1234));
         assert!(s.filter("video").is_none());
         assert_eq!(s.filter("doc").unwrap().extensions, "md;txt");
         let p = s.filter("proj").unwrap();

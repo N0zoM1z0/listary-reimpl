@@ -141,3 +141,19 @@ pub fn create_in(folder: &str, name: &str, dir: bool) -> std::io::Result<String>
     }
     Ok(p.to_string_lossy().into_owned())
 }
+
+/// Drag `path` out of our window (drop into Explorer, editors, mail, ...).
+/// Runs the OLE drag loop; returns once the drop finished or was cancelled.
+pub fn begin_drag(hwnd: HWND, path: &str) -> bool {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop};
+    let p = WStr::new(path);
+    // SAFETY: COM calls on interfaces created here; OLE is initialised on the UI thread.
+    let r = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(p.pcwstr(), None)
+            .and_then(|item| item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+            .and_then(|data| SHDoDragDrop(hwnd, &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK))
+    };
+    r.map_err(|e| log(&format!("drag {path}: {e}"))).is_ok()
+}
