@@ -78,6 +78,10 @@ window hotkey", e.g. `Ctrl+Alt+F`), by pressing the launcher hotkey again
 while the launcher shows a query, or with the launcher's last result "Show
 all N results".
 
+Folders show their total size too, worked out in the background for the
+rows in view ("> 12.3 GB" when a very large folder was only partly
+counted). Dark mode covers the column titles.
+
 | Key / action | Effect |
 | --- | --- |
 | type | search (same syntax as the launcher) |

@@ -65,6 +65,7 @@ const TIMER_PREVIEW: usize = 1;
 const TIMER_LIVE: usize = 2;
 const TIMER_REPAINT: usize = 3;
 const TIMER_MENU: usize = 4;
+const TIMER_META: usize = 5;
 
 /// Columns: (settings id, title, right aligned).
 const COLUMNS: [(&str, &str, bool); 4] = [("FileName", "Name", false), ("Path", "Folder", false), ("DateModified", "Date modified", false), ("Size", "Size", true)];
@@ -118,6 +119,114 @@ struct Reply {
 struct Meta {
     size: Option<u64>,
     icon: Option<i32>,
+    /// A folder's size is a lower bound (the walk was cut short).
+    partial: bool,
+}
+
+/// A folder's total size: walked on its own low-priority thread, for the
+/// rows in view, and kept for a few minutes across searches.
+struct FolderJob {
+    generation: u64,
+    id: EntryId,
+    path: String,
+}
+
+const FOLDER_WALK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const FOLDER_WALK_MAX_ENTRIES: u64 = 200_000;
+const FOLDER_SIZE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Bytes under `path` (files only, links and junctions not followed);
+/// `None` if it cannot be read; `(size, true)` when cut short (budget,
+/// or `stop` says the rows changed).
+fn folder_size(path: &str, stop: &dyn Fn() -> bool) -> Option<(u64, bool)> {
+    use windows::Win32::Storage::FileSystem::{FIND_FIRST_EX_LARGE_FETCH, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW};
+    let t0 = Instant::now();
+    let mut stack = vec![path.trim_end_matches('\\').to_string()];
+    let (mut total, mut seen, mut first) = (0u64, 0u64, true);
+    while let Some(dir) = stack.pop() {
+        if t0.elapsed() > FOLDER_WALK_BUDGET || seen > FOLDER_WALK_MAX_ENTRIES || stop() {
+            return Some((total, true));
+        }
+        let pattern = WStr::new(&format!("{dir}\\*"));
+        let mut fd = WIN32_FIND_DATAW::default();
+        // SAFETY: plain directory enumeration; the handle is closed below.
+        let h = unsafe { FindFirstFileExW(pattern.pcwstr(), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
+        let Ok(h) = h else {
+            if first {
+                return None;
+            }
+            continue;
+        };
+        first = false;
+        loop {
+            seen += 1;
+            let name = from_wide(&fd.cFileName);
+            if name != "." && name != ".." {
+                if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    if fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                        stack.push(format!("{dir}\\{name}"));
+                    }
+                } else {
+                    total += (fd.nFileSizeHigh as u64) << 32 | fd.nFileSizeLow as u64;
+                }
+            }
+            // SAFETY: valid find handle.
+            if unsafe { FindNextFileW(h, &mut fd) }.is_err() {
+                break;
+            }
+        }
+        // SAFETY: closing our own handle.
+        unsafe {
+            let _ = FindClose(h);
+        }
+    }
+    Some((total, false))
+}
+
+fn folder_worker(b: Arc<Backend>, rx: Receiver<FolderJob>, hwnd: isize) {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+    // SAFETY: lowers this thread's CPU and I/O priority.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    let mut cache: HashMap<String, (u64, bool, Instant)> = HashMap::new();
+    while let Ok(job) = rx.recv() {
+        let mut jobs = vec![job];
+        while let Ok(j) = rx.try_recv() {
+            jobs.push(j);
+        }
+        for j in jobs {
+            let current = || b.meta_generation.load(Ordering::SeqCst) != j.generation || !b.in_view.lock().unwrap().contains(&j.id);
+            if current() {
+                b.skipped.lock().unwrap().push(j.id);
+                continue;
+            }
+            let key = j.path.to_lowercase();
+            let got = match cache.get(&key).filter(|c| c.2.elapsed() < FOLDER_SIZE_TTL) {
+                Some(&(size, partial, _)) => Some((size, partial)),
+                None => {
+                    let r = folder_size(&j.path, &current);
+                    // Cut short because the rows changed: not a real answer.
+                    if current() {
+                        b.skipped.lock().unwrap().push(j.id);
+                        continue;
+                    }
+                    if let Some((size, partial)) = r {
+                        cache.insert(key, (size, partial, Instant::now()));
+                    }
+                    r
+                }
+            };
+            if let Some((size, partial)) = got {
+                b.meta.lock().unwrap().push((j.id, Meta { size: Some(size), icon: None, partial }));
+                post(hwnd, WM_SW_META, j.generation as usize, 0);
+            }
+        }
+        if cache.len() > 20_000 {
+            cache.retain(|_, c| c.2.elapsed() < FOLDER_SIZE_TTL);
+        }
+    }
 }
 
 enum MetaJob {
@@ -162,6 +271,10 @@ struct Backend {
     meta_generation: AtomicU64,
     preview: Mutex<Option<PreviewData>>,
     preview_seq: AtomicU64,
+    /// Rows in view (the folder walker only works for these).
+    in_view: Mutex<HashSet<EntryId>>,
+    /// Folders dropped because they left the view: ask again when back.
+    skipped: Mutex<Vec<EntryId>>,
 }
 
 fn search_worker(b: Arc<Backend>, rx: Receiver<Request>, hwnd: isize) {
@@ -320,6 +433,25 @@ struct Fit {
     width: i32,
 }
 
+/// Fill `rc` with 0xRRGGBB.
+///
+/// # Safety
+/// `hdc` must be a valid DC.
+unsafe fn fill(hdc: HDC, rc: &RECT, rgb: u32) {
+    // SAFETY: stock DC brush, restored after.
+    unsafe {
+        let old = SelectObject(hdc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(hdc, colorref(rgb));
+        let _ = PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, PATCOPY);
+        SelectObject(hdc, old);
+    }
+}
+
+/// "57.0 KB"; "> 12.3 GB" for a folder walked only in part.
+fn size_label(size: u64, partial: bool) -> String {
+    if partial { format!("> {}", format_size(size)) } else { format_size(size) }
+}
+
 /// Cut `text` to `avail` px in the DC's font, ending in "…" when cut.
 fn fit_text(hdc: HDC, text: &[u16], avail: i32) -> Fit {
     // SAFETY: plain GDI measuring into locals.
@@ -474,6 +606,7 @@ pub struct SearchWindow {
     backend: Arc<Backend>,
     tx: Sender<Request>,
     meta_tx: Sender<MetaJob>,
+    folder_tx: Sender<FolderJob>,
     generation: Cell<u64>,
     shown_generation: Cell<u64>,
     /// The search in flight only refreshes the current results (re-sort,
@@ -491,6 +624,8 @@ pub struct SearchWindow {
     himl: Cell<isize>,
     meta: RefCell<HashMap<EntryId, Meta>>,
     requested: RefCell<HashSet<EntryId>>,
+    meta_paint_pending: Cell<bool>,
+    meta_paint_generation: Cell<u64>,
     ext_icons: RefCell<HashMap<String, i32>>,
     side: RefCell<Vec<Side>>,
     preview_data: RefCell<Option<PreviewData>>,
@@ -636,6 +771,7 @@ impl SearchWindow {
         };
         let (tx, rx) = channel();
         let (meta_tx, meta_rx) = channel();
+        let (folder_tx, folder_rx) = channel();
         let backend = Arc::new(Backend {
             app: shared,
             latest: AtomicU64::new(0),
@@ -645,6 +781,8 @@ impl SearchWindow {
             meta_generation: AtomicU64::new(0),
             preview: Mutex::new(None),
             preview_seq: AtomicU64::new(0),
+            in_view: Mutex::new(HashSet::new()),
+            skipped: Mutex::new(Vec::new()),
         });
         {
             let b = backend.clone();
@@ -652,6 +790,8 @@ impl SearchWindow {
             std::thread::Builder::new().name("search-window".into()).spawn(move || search_worker(b, rx, h)).expect("spawn search window worker");
             let b = backend.clone();
             std::thread::Builder::new().name("search-window-meta".into()).spawn(move || meta_worker(b, meta_rx, h)).expect("spawn metadata worker");
+            let b = backend.clone();
+            std::thread::Builder::new().name("search-window-folders".into()).spawn(move || folder_worker(b, folder_rx, h)).expect("spawn folder size worker");
         }
         // SAFETY: plain query.
         let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96)) as f32 / 96.0;
@@ -665,6 +805,7 @@ impl SearchWindow {
             backend,
             tx,
             meta_tx,
+            folder_tx,
             generation: Cell::new(0),
             shown_generation: Cell::new(0),
             refreshing: Cell::new(false),
@@ -678,6 +819,8 @@ impl SearchWindow {
             himl: Cell::new(0),
             meta: RefCell::new(HashMap::new()),
             requested: RefCell::new(HashSet::new()),
+            meta_paint_pending: Cell::new(false),
+            meta_paint_generation: Cell::new(0),
             ext_icons: RefCell::new(HashMap::new()),
             side: RefCell::new(Vec::new()),
             preview_data: RefCell::new(None),
@@ -1135,6 +1278,43 @@ impl SearchWindow {
         self.fitted.borrow_mut().clear();
     }
 
+    /// A column title in the theme's colours (the themed header stays light
+    /// under a dark theme): hover tint, title, sort arrow, divider.
+    fn draw_header_item(&self, header: HWND, cd: &NMCUSTOMDRAW) {
+        let p = self.palette.get();
+        let i = cd.dwItemSpec;
+        let rc = cd.rc;
+        // SAFETY: header queries and GDI drawing on the header's DC.
+        unsafe {
+            let hot = cd.uItemState.0 & (CDIS_HOT.0 | CDIS_SELECTED.0) != 0;
+            fill(cd.hdc, &rc, if hot { blend(p.selected, p.bg, 0.45) } else { p.bg });
+            fill(cd.hdc, &RECT { left: rc.right - 1, top: rc.top + self.px(6.0), right: rc.right, bottom: rc.bottom - self.px(6.0) }, p.border);
+            let mut item = HDITEMW { mask: HDI_FORMAT, ..Default::default() };
+            SendMessageW(header, HDM_GETITEMW, WPARAM(i), LPARAM(&mut item as *mut _ as isize));
+            let Some((_, title, right)) = COLUMNS.get(i) else { return };
+            SetBkMode(cd.hdc, TRANSPARENT);
+            SetTextColor(cd.hdc, colorref(p.text));
+            let pad = self.px(8.0);
+            let mut t: Vec<u16> = title.encode_utf16().collect();
+            let mut r = RECT { left: rc.left + pad, top: rc.top, right: rc.right - pad, bottom: rc.bottom };
+            DrawTextW(cd.hdc, &mut t, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | if *right { DT_RIGHT } else { DT_LEFT });
+            // Sort arrow, centred at the top like Explorer's.
+            let arrow = if item.fmt.0 & HDF_SORTUP.0 != 0 {
+                Some(0x02C4u16)
+            } else if item.fmt.0 & HDF_SORTDOWN.0 != 0 {
+                Some(0x02C5u16)
+            } else {
+                None
+            };
+            if let Some(a) = arrow {
+                SetTextColor(cd.hdc, colorref(p.subtext));
+                let mut t = [a];
+                let mut r = RECT { left: rc.left, top: rc.top - self.px(5.0), right: rc.right, bottom: rc.top + self.px(9.0) };
+                DrawTextW(cd.hdc, &mut t, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
+            }
+        }
+    }
+
     /// Draw row `i` ourselves (`NM_CUSTOMDRAW`): the list view's own
     /// drawing costs ~1.5 ms a row in GDI (themed backgrounds, measuring
     /// and ellipsis per cell on every paint), which made dragging the
@@ -1192,7 +1372,7 @@ impl SearchWindow {
                     2 => &row.modified,
                     _ => {
                         size_text = match self.meta.borrow().get(&row.id).and_then(|m| m.size) {
-                            Some(sz) if !row.is_dir => format_size(sz).encode_utf16().collect(),
+                            Some(sz) => size_label(sz, self.meta.borrow().get(&row.id).is_some_and(|m| m.partial)).encode_utf16().collect(),
                             _ => Vec::new(),
                         };
                         &size_text
@@ -1227,11 +1407,29 @@ impl SearchWindow {
 
     /// Queue sizes / own icons for rows `from..=to`.
     fn request_meta(&self, from: i32, to: i32) {
+        {
+            let mut req = self.requested.borrow_mut();
+            for id in self.backend.skipped.lock().unwrap().drain(..) {
+                req.remove(&id);
+            }
+        }
+        {
+            let ids = self.ids.borrow();
+            let lo = from.max(0) as usize;
+            let hi = ((to.min(from + 400)).max(-1) + 1).max(0) as usize;
+            *self.backend.in_view.lock().unwrap() = ids.get(lo..hi.min(ids.len())).map(|v| v.iter().copied().collect()).unwrap_or_default();
+        }
         let mut jobs = Vec::new();
         for i in from.max(0)..=to.min(from + 400) {
             let Some(r) = self.row(i) else { continue };
-            if r.path.is_empty() || (r.is_dir && !r.own_icon) || self.meta.borrow().contains_key(&r.id) || !self.requested.borrow_mut().insert(r.id) {
+            if r.path.is_empty() || self.meta.borrow().contains_key(&r.id) || !self.requested.borrow_mut().insert(r.id) {
                 continue;
+            }
+            if r.is_dir {
+                let _ = self.folder_tx.send(FolderJob { generation: self.backend.meta_generation.load(Ordering::SeqCst), id: r.id, path: r.path.clone() });
+                if !r.own_icon {
+                    continue;
+                }
             }
             jobs.push((r.id, r.path, r.is_dir, r.own_icon));
         }
@@ -1251,7 +1449,14 @@ impl SearchWindow {
         {
             let mut m = self.meta.borrow_mut();
             for (id, meta) in got {
-                m.insert(id, meta);
+                let e = m.entry(id).or_default();
+                if meta.size.is_some() {
+                    e.size = meta.size;
+                    e.partial = meta.partial;
+                }
+                if meta.icon.is_some() {
+                    e.icon = meta.icon;
+                }
             }
         }
         // SAFETY: our own control.
@@ -1280,7 +1485,7 @@ impl SearchWindow {
                 2 => &row.modified,
                 _ => {
                     size_text = match self.meta.borrow().get(&row.id).and_then(|m| m.size) {
-                        Some(s) if !row.is_dir => format_size(s).encode_utf16().collect(),
+                        Some(s) => size_label(s, self.meta.borrow().get(&row.id).is_some_and(|m| m.partial)).encode_utf16().collect(),
                         _ => Vec::new(),
                     };
                     &size_text
@@ -2002,6 +2207,56 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     // SAFETY: plain query of our own parent.
     let parent = unsafe { GetParent(hwnd).unwrap_or_default() };
     match msg {
+        // The column titles: the header's text follows the theme (a themed
+        // header keeps black text on the dark background otherwise).
+        WM_NOTIFY => {
+            // SAFETY: lparam points to an NMHDR-prefixed notification struct.
+            let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+            // SAFETY: plain query.
+            let header = unsafe { HWND(SendMessageW(hwnd, LVM_GETHEADER, WPARAM(0), LPARAM(0)).0 as *mut _) };
+            if hdr.code == NM_CUSTOMDRAW && hdr.hwndFrom == header {
+                // SAFETY: a header's custom draw notification is an NMCUSTOMDRAW.
+                let cd = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                if let Some(s) = sw() {
+                    match cd.dwDrawStage {
+                        CDDS_PREPAINT => {
+                            // The strip right of the last column.
+                            let mut rc = RECT::default();
+                            // SAFETY: plain query and fill on the header's DC.
+                            unsafe {
+                                let _ = GetClientRect(header, &mut rc);
+                                fill(cd.hdc, &rc, s.palette.get().bg);
+                            }
+                            return LRESULT((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
+                        }
+                        CDDS_POSTPAINT => {
+                            // The header's own filler right of the last column.
+                            // SAFETY: header queries and a fill on its DC.
+                            unsafe {
+                                let n = SendMessageW(header, HDM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+                                let mut last = RECT::default();
+                                let mut right = 0;
+                                for k in 0..n {
+                                    if SendMessageW(header, HDM_GETITEMRECT, WPARAM(k), LPARAM(&mut last as *mut _ as isize)).0 != 0 {
+                                        right = right.max(last.right);
+                                    }
+                                }
+                                let mut rc = RECT::default();
+                                let _ = GetClientRect(header, &mut rc);
+                                rc.left = right;
+                                fill(cd.hdc, &rc, s.palette.get().bg);
+                            }
+                            return LRESULT(CDRF_DODEFAULT as isize);
+                        }
+                        CDDS_ITEMPREPAINT => {
+                            s.draw_header_item(header, cd);
+                            return LRESULT(CDRF_SKIPDEFAULT as isize);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         WM_PAINT if perf::on() => {
             let t = Instant::now();
             // SAFETY: default handling, timed.
@@ -2158,7 +2413,15 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     // SAFETY: the notification is an NMLVCUSTOMDRAW.
                     let cd = unsafe { &*(lparam.0 as *const NMLVCUSTOMDRAW) };
                     return Some(LRESULT(match cd.nmcd.dwDrawStage {
-                        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as isize,
+                        CDDS_PREPAINT => {
+                            // Below the last row (the list view's own
+                            // background stays light under a dark theme).
+                            // SAFETY: filling the DC the list view paints with.
+                            unsafe {
+                                fill(cd.nmcd.hdc, &cd.nmcd.rc, s.palette.get().bg);
+                            }
+                            CDRF_NOTIFYITEMDRAW as isize
+                        }
                         CDDS_ITEMPREPAINT if s.draw_row(cd.nmcd.hdc, cd.nmcd.dwItemSpec as i32) => CDRF_SKIPDEFAULT as isize,
                         _ => CDRF_DODEFAULT as isize,
                     }));
@@ -2284,6 +2547,14 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 TIMER_PREVIEW => s.load_preview(),
                 TIMER_MENU => s.prefetch_menu(),
                 TIMER_LIVE => s.live_tick(),
+                TIMER_META => {
+                    // SAFETY: one-shot timer.
+                    unsafe {
+                        let _ = KillTimer(s.hwnd, TIMER_META);
+                    }
+                    s.meta_paint_pending.set(false);
+                    s.take_meta(s.meta_paint_generation.get());
+                }
                 TIMER_REPAINT => {
                     // SAFETY: one-shot timer; repaint the list.
                     unsafe {
@@ -2300,7 +2571,14 @@ fn handle(s: &SearchWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_SW_META => {
-            s.take_meta(wparam.0 as u64);
+            // Sizes arrive one by one (folders): one repaint per 80 ms.
+            if !s.meta_paint_pending.replace(true) {
+                s.meta_paint_generation.set(wparam.0 as u64);
+                // SAFETY: one-shot timer on our own window.
+                unsafe {
+                    let _ = SetTimer(s.hwnd, TIMER_META, 80, None);
+                }
+            }
             Some(LRESULT(0))
         }
         WM_SW_PREVIEW => {

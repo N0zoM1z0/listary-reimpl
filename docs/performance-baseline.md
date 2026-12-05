@@ -102,3 +102,13 @@ texts cut to the column width once and kept):
 
 The window under test is layered (transparent, click-through), which
 adds to the page-step frames; the paint figures are the control's own.
+
+Folder sizes (added later) are walked on a background-priority thread for
+the rows in view only (2 s / 200 k entries per folder, then shown as a
+lower bound "> …"; cached 5 minutes); a walk stops when its row leaves the
+view, and arriving sizes repaint the list at most every 80 ms. With them
+(`--query sora`, 595 files and folders): page step p50 32–34 ms, p95
+43–45 ms; without the coalescing and the in-view check it was p50 55 ms,
+p95 136 ms.
+
+Idle cost of the running app (60 s, nothing used): 0 ms CPU.

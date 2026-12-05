@@ -185,3 +185,55 @@ pub fn show_menu(shared: &Shared, dlg: HWND) {
         _ => {}
     }
 }
+
+/// `--perf-events`: how many WinEvents the hooks would receive (counting
+/// only, nothing acted on) and what receiving them costs this process.
+pub fn perf_events() {
+    use std::sync::atomic::AtomicU64;
+    static N: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    unsafe extern "system" fn count(_h: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, _c: i32, _t: u32, _tm: u32) {
+        let i = match event {
+            EVENT_OBJECT_NAMECHANGE if id_object == OBJID_WINDOW.0 && !hwnd.0.is_null() => 1,
+            EVENT_OBJECT_NAMECHANGE => 0,
+            _ => 2,
+        };
+        N[i].fetch_add(1, Ordering::Relaxed);
+    }
+    let cpu = || {
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        // SAFETY: plain query of our own process times.
+        unsafe {
+            let _ = windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u);
+        }
+        let ms = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e4;
+        ms(k) + ms(u)
+    };
+    for (label, names) in [("foreground only", false), ("foreground + name changes", true)] {
+        for n in &N {
+            n.store(0, Ordering::SeqCst);
+        }
+        // SAFETY: out-of-context hooks on this pumping thread, removed below.
+        let hooks = unsafe {
+            let mut v = vec![SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(count), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)];
+            if names {
+                v.push(SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(count), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+            }
+            v
+        };
+        let c0 = cpu();
+        crate::util::pump_for(std::time::Duration::from_secs(20));
+        let used = cpu() - c0;
+        for h in hooks {
+            // SAFETY: our own hooks.
+            unsafe {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(h);
+            }
+        }
+        println!(
+            "{label}: 20 s, {} name changes ({} of top-level windows), {} foreground; cpu {used:.0} ms",
+            N[0].load(Ordering::SeqCst) + N[1].load(Ordering::SeqCst),
+            N[1].load(Ordering::SeqCst),
+            N[2].load(Ordering::SeqCst)
+        );
+    }
+}

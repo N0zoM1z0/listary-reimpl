@@ -1419,6 +1419,10 @@ pub fn run() -> windows::core::Result<()> {
     if let Some(i) = args.iter().position(|a| a == "--screenshot-launcher") {
         return screenshot_launcher(&args, i);
     }
+    if args.iter().any(|a| a == "--perf-events") {
+        crate::quickswitch::perf_events();
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--perf-search") {
         return crate::searchwin::perf_scroll(&args);
     }
