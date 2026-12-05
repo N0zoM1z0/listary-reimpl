@@ -128,6 +128,7 @@ pub fn import_listary(hwnd: HWND) {
         let mut h = a.shared.history.lock().unwrap().clone();
         let r = lr_settings::import::import_listary(&dir, &mut s, &mut h);
         if r.is_ok() {
+            crate::favorites::fill_names(&mut s);
             let _ = a.shared.store.save_settings(&s);
             let _ = a.shared.store.save_history(&h);
             *a.shared.settings.write().unwrap() = s;

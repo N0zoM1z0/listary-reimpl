@@ -126,6 +126,8 @@ pub struct App {
     selected: usize,
     scroll: usize,
     hover: Option<usize>,
+    /// Wheel movement not yet worth a row (touchpads send small steps).
+    wheel_rest: i32,
     lay: Layout,
     fonts: Fonts,
     factory: ID2D1Factory,
@@ -510,9 +512,10 @@ impl App {
         if qs.double_click_menu || qs.dialog_bar {
             crate::uia::warm();
         }
-        let home = std::env::var("USERPROFILE").unwrap_or_default();
-        let mut folders: Vec<String> = ["Desktop", "Downloads", "Documents", "Pictures"].iter().map(|n| format!(r"{home}\{n}")).collect();
-        folders.extend(self.shared.settings.read().unwrap().favorites.iter().map(|f| f.path.clone()));
+        // The favorites' icons (their own, e.g. Downloads' arrow).
+        let favs = self.shared.settings.read().unwrap().favorites.clone();
+        let folders: Vec<String> = favs.iter().map(|f| crate::favorites::resolve(&f.path).0.unwrap_or_else(|| f.path.clone())).collect();
+        crate::popupmenu::set_own_icons(folders.iter().filter(|p| !lr_settings::model::is_shell_path(p)).cloned().collect());
         crate::popupmenu::warm_icons(folders);
         shellwin::refresh_open_folders();
     }
@@ -542,6 +545,33 @@ impl App {
                 self.target = None;
             }
         }
+    }
+
+    /// The wheel scrolls the list one row per notch (as the reference's
+    /// list scrolls its view; the selection stays, the row under the
+    /// mouse is highlighted and takes a click).
+    fn wheel(&mut self, delta: i32) {
+        self.wheel_rest += delta;
+        let rows = self.wheel_rest / WHEEL_DELTA as i32;
+        if rows == 0 {
+            return;
+        }
+        self.wheel_rest -= rows * WHEEL_DELTA as i32;
+        let max = self.items.len().saturating_sub(self.visible_rows());
+        let scroll = (self.scroll as isize - rows as isize).clamp(0, max as isize) as usize;
+        if scroll == self.scroll {
+            return;
+        }
+        self.scroll = scroll;
+        // The row under the mouse changed with the list.
+        let mut pt = POINT::default();
+        // SAFETY: plain queries on our own window.
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        self.hover = self.lay.row_at(pt.y as f32).map(|r| r + self.scroll).filter(|&i| i < self.items.len() && i < self.scroll + self.visible_rows());
+        self.invalidate();
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1102,8 +1132,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL => {
-            let delta = (wparam.0 >> 16) as i16;
-            with_app(|a| a.move_selection(if delta > 0 { -3 } else { 3 }));
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            with_app(|a| a.wheel(delta));
             Some(LRESULT(0))
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
@@ -1433,10 +1463,16 @@ pub fn run() -> windows::core::Result<()> {
 
     let store = Store::default_location();
     let _ = std::fs::create_dir_all(store.dir());
-    let settings = store.load_settings().unwrap_or_else(|e| {
+    let mut settings = store.load_settings().unwrap_or_else(|e| {
         log(&format!("settings: {e}; using defaults"));
         Settings::default()
     });
+    // Default favorites for settings written before they existed, named
+    // as the shell names them (此电脑, Quick Access…).
+    let seeded = settings.seed_favorites();
+    if crate::favorites::fill_names(&mut settings) | seeded {
+        let _ = store.save_settings(&settings);
+    }
     let history = store.load_history().unwrap_or_default();
     if let Some(table) = settings_pinyin_table() {
         lr_matcher::pinyin::PinyinTable::install(table);
@@ -1547,6 +1583,7 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
         selected: 0,
         scroll: 0,
         hover: None,
+        wheel_rest: 0,
         fonts: Fonts::new(1.0)?,
         lay,
         factory,
@@ -1587,6 +1624,9 @@ fn screenshot_menu(args: &[String], at: usize) -> windows::core::Result<()> {
     let store = Store::default_location();
     let mut settings = store.load_settings().unwrap_or_default();
     settings.appearance.theme = if args.iter().any(|a| a == "--dark") { Theme::Dark } else { Theme::Light };
+    // As the app shows them (not saved).
+    settings.seed_favorites();
+    crate::favorites::fill_names(&mut settings);
     let history = store.load_history().unwrap_or_default();
     let index = IndexService::from_table(store.clone(), lr_index::FileTable::new(), String::new());
     let shared = Arc::new(Shared::new(index, settings, history, store));
@@ -1745,6 +1785,25 @@ pub(crate) fn test_type(query: &str) {
 /// The results on screen, once the last query's are in.
 pub(crate) fn test_results() -> Option<Vec<Item>> {
     with_app(|a| (a.shown == a.generation).then(|| a.items.clone())).flatten()
+}
+
+/// Fill the list with `n` rows, then turn the wheel by each of `deltas`:
+/// (first visible row, selected row) after each (self-checks).
+pub(crate) fn test_wheel(n: usize, deltas: &[i32]) -> Vec<(usize, usize)> {
+    with_app(|a| {
+        a.items = (0..n).map(|i| Item::new(Kind::Folder, format!("row {i}"), String::new(), format!("C:\\row{i}"))).collect();
+        a.selected = 0;
+        a.scroll = 0;
+        a.wheel_rest = 0;
+        deltas
+            .iter()
+            .map(|&d| {
+                a.wheel(d);
+                (a.scroll, a.selected)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The warm-ups a running app has done by the time the user acts.

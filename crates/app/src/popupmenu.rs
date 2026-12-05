@@ -4,7 +4,9 @@
 //!
 //! * rounded, shadowed panel; an icon column (shell icons for folders,
 //!   symbols for commands), the label, a muted hint on the right;
-//! * group titles and separators; submenus and *folders* open on hover
+//! * group titles (optionally with a button on the right, like the ☆ "add
+//!   this folder" of the Favorites title) and separators; submenus and
+//!   *folders* open on hover
 //!   (a folder item itself is clickable and lists its subfolders, so one
 //!   can walk down a tree);
 //! * keyboard: ↑ ↓, → opens, ← / Esc goes back, Enter runs, a letter jumps;
@@ -55,6 +57,9 @@ pub const GLYPH_HISTORY: &str = "\u{E81C}";
 pub const GLYPH_TERMINAL: &str = "\u{E756}";
 pub const GLYPH_COPY: &str = "\u{E8C8}";
 pub const GLYPH_SETTINGS: &str = "\u{E713}";
+/// Star outline / filled (Segoe Fluent Icons / MDL2 Assets).
+pub const GLYPH_STAR: &str = "\u{E734}";
+pub const GLYPH_STAR_FILLED: &str = "\u{E735}";
 
 #[derive(Clone, Debug)]
 pub enum Icon {
@@ -87,35 +92,49 @@ pub struct Entry {
     pub hint: String,
     pub icon: Icon,
     pub kind: Kind,
+    /// A group title's button: (id returned as `Picked::Id`, glyph, the
+    /// text shown next to it on hover).
+    pub action: Option<(u32, &'static str, String)>,
 }
 
 impl Entry {
     pub fn item(label: impl Into<String>, glyph: &'static str, id: u32) -> Entry {
-        Entry { label: label.into(), hint: String::new(), icon: Icon::Glyph(glyph), kind: Kind::Item(id) }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::Glyph(glyph), kind: Kind::Item(id), action: None }
     }
     pub fn folder(label: impl Into<String>, path: impl Into<String>) -> Entry {
         let path = path.into();
-        Entry { label: label.into(), hint: String::new(), icon: Icon::Shell(path.clone()), kind: Kind::Folder(path) }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::Shell(path.clone()), kind: Kind::Folder(path), action: None }
     }
     pub fn file(label: impl Into<String>, path: impl Into<String>) -> Entry {
         let path = path.into();
         let ext = path.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
-        Entry { label: label.into(), hint: String::new(), icon: Icon::FileType(ext), kind: Kind::File(path) }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::FileType(ext), kind: Kind::File(path), action: None }
     }
     pub fn submenu(label: impl Into<String>, glyph: &'static str, children: Vec<Entry>) -> Entry {
-        Entry { label: label.into(), hint: String::new(), icon: Icon::Glyph(glyph), kind: Kind::Submenu(children) }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::Glyph(glyph), kind: Kind::Submenu(children), action: None }
     }
     pub fn header(label: impl Into<String>) -> Entry {
-        Entry { label: label.into(), hint: String::new(), icon: Icon::None, kind: Kind::Header }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::None, kind: Kind::Header, action: None }
     }
     pub fn separator() -> Entry {
-        Entry { label: String::new(), hint: String::new(), icon: Icon::None, kind: Kind::Separator }
+        Entry { label: String::new(), hint: String::new(), icon: Icon::None, kind: Kind::Separator, action: None }
     }
     pub fn disabled(label: impl Into<String>) -> Entry {
-        Entry { label: label.into(), hint: String::new(), icon: Icon::None, kind: Kind::Disabled }
+        Entry { label: label.into(), hint: String::new(), icon: Icon::None, kind: Kind::Disabled, action: None }
+    }
+    /// A place that is not a plain folder (This PC, Quick Access): opens
+    /// like a folder (`Picked::Path`) but lists nothing on hover.
+    pub fn place(label: impl Into<String>, path: impl Into<String>) -> Entry {
+        let path = path.into();
+        Entry { label: label.into(), hint: String::new(), icon: Icon::Shell(path.clone()), kind: Kind::File(path), action: None }
     }
     pub fn with_hint(mut self, hint: impl Into<String>) -> Entry {
         self.hint = hint.into();
+        self
+    }
+    /// A button on the right of a group title.
+    pub fn with_action(mut self, id: u32, glyph: &'static str, tip: impl Into<String>) -> Entry {
+        self.action = Some((id, glyph, tip.into()));
         self
     }
     fn selectable(&self) -> bool {
@@ -199,6 +218,8 @@ struct Menu {
     pending_open: Option<(usize, usize)>,
     /// The root has been drawn once (self-checks).
     painted: bool,
+    /// A group title's button under the mouse: (level, index).
+    hot_action: Option<(usize, usize)>,
 }
 
 thread_local! {
@@ -250,7 +271,26 @@ fn icon_key(path: &str, file_type: bool) -> String {
 /// folders share one.
 fn load_pixels(wic: &IWICImagingFactory, list: &IImageList, path: &str, file_type: bool) -> Option<IWICBitmap> {
     let mut sfi = SHFILEINFOW::default();
-    let special = !file_type && (path.len() <= 3 || std::env::var("USERPROFILE").is_ok_and(|h| path.starts_with(&h) && path[h.len()..].matches('\\').count() <= 1));
+    let special = !file_type
+        && (path.len() <= 3
+            || std::env::var("USERPROFILE").is_ok_and(|h| path.starts_with(&h) && path[h.len()..].matches('\\').count() <= 1)
+            || OWN_ICONS.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(path)));
+    let shell = !file_type && lr_settings::model::is_shell_path(path);
+    if shell {
+        // This PC, Quick Access…: through the item's ID list.
+        let p = WStr::new(&lr_settings::model::shell_form(path));
+        let mut pidl: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: the ID list is freed right after the query.
+        unsafe {
+            windows::Win32::UI::Shell::SHParseDisplayName(p.pcwstr(), None, &mut pidl, 0, None).ok()?;
+            let r = SHGetFileInfoW(PCWSTR(pidl as *const u16), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | windows::Win32::UI::Shell::SHGFI_PIDL);
+            windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+            if r == 0 {
+                return None;
+            }
+        }
+        return hicon_pixels(wic, list, sfi.iIcon);
+    }
     let (q, attrs, flags) = if file_type {
         (WStr::new(&format!("x.{path}")), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)
     } else if special {
@@ -263,7 +303,33 @@ fn load_pixels(wic: &IWICImagingFactory, list: &IImageList, path: &str, file_typ
         if SHGetFileInfoW(q.pcwstr(), attrs, Some(&mut sfi), std::mem::size_of::<SHFILEINFOW>() as u32, flags) == 0 {
             return None;
         }
-        let hicon = list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0).ok()?;
+    }
+    hicon_pixels(wic, list, sfi.iIcon)
+}
+
+/// Paths drawn with their own shell icon even when they are plain folders
+/// (favorites).
+static OWN_ICONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_own_icons(paths: Vec<String>) {
+    let mut own = OWN_ICONS.lock().unwrap();
+    if *own == paths {
+        return;
+    }
+    // Forget icons read before a folder became a favorite.
+    if let Some(cache) = ICON_CACHE.lock().unwrap().as_mut() {
+        for p in paths.iter().filter(|p| !own.contains(p)) {
+            cache.remove(&icon_key(p, false));
+        }
+    }
+    *own = paths;
+}
+
+/// Image-list icon `index` as a premultiplied WIC bitmap.
+fn hicon_pixels(wic: &IWICImagingFactory, list: &IImageList, index: i32) -> Option<IWICBitmap> {
+    // SAFETY: the icon handle is destroyed after the copy.
+    unsafe {
+        let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
         let r = (|| -> windows::core::Result<IWICBitmap> {
             let src = wic.CreateBitmapFromHICON(hicon)?;
             let conv = wic.CreateFormatConverter()?;
@@ -348,7 +414,9 @@ impl Menu {
             y += self.item_h(e);
             let label = text_width(&self.dw, if matches!(e.kind, Kind::Header) { &self.header } else { &self.text }, &e.label);
             let hint = if e.hint.is_empty() { 0.0 } else { self.px(24.0) + text_width(&self.dw, &self.hint, &e.hint).min(self.px(HINT_MAX)) };
-            widest = widest.max(label + hint);
+            // A title's button, and its text shown on hover.
+            let action = e.action.as_ref().map_or(0.0, |(_, _, tip)| self.px(24.0 + 18.0) + text_width(&self.dw, &self.hint, tip));
+            widest = widest.max(label + hint.max(action));
         }
         let width = (self.px(12.0 + 28.0 + 8.0 + 30.0 + 6.0) + widest).clamp(self.px(220.0), self.px(480.0));
         (tops, y + self.px(5.0), width)
@@ -433,6 +501,17 @@ impl Menu {
                     }
                     Kind::Header => {
                         draw(&e.label, &self.header, rect(self.px(16.0), top + self.px(4.0), x1, top + h), &sub);
+                        if let Some((_, glyph, tip)) = &e.action {
+                            let b = self.action_rect(width, top);
+                            let hot = self.hot_action == Some((li, i));
+                            if hot {
+                                let r = D2D1_ROUNDED_RECT { rect: b, radiusX: self.px(5.0), radiusY: self.px(5.0) };
+                                base.FillRoundedRectangle(&r, &sel);
+                                let tw = text_width(&self.dw, &self.hint, tip) + self.px(2.0);
+                                draw(tip, &self.hint, rect(b.left - tw - self.px(6.0), top + self.px(4.0), b.left - self.px(6.0), top + h), &sub);
+                            }
+                            draw(glyph, &self.glyph, rect(b.left, b.top + self.px(1.0), b.right, b.bottom + self.px(1.0)), if hot { &accent } else { &sub });
+                        }
                         continue;
                     }
                     _ => {}
@@ -480,6 +559,23 @@ impl Menu {
         if li == 0 {
             self.painted = true;
         }
+    }
+
+    /// The button of a group title whose row starts at `top` (client px).
+    fn action_rect(&self, width: f32, top: f32) -> D2D_RECT_F {
+        let size = self.px(24.0);
+        let right = width - self.px(10.0);
+        let y = top + self.px(4.0) + (self.px(26.0) - self.px(4.0) - size) / 2.0;
+        rect(right - size, y, right, y + size)
+    }
+
+    /// The group-title button under client (x, y) of level `li`.
+    fn action_at(&self, li: usize, x: f32, y: f32) -> Option<(usize, u32)> {
+        let i = self.hit(li, y)?;
+        let lv = &self.levels[li];
+        let (id, _, _) = lv.entries[i].action.as_ref()?;
+        let b = self.action_rect(lv.width, lv.tops[i] - lv.scroll);
+        (x >= b.left - self.px(4.0) && x <= b.right + self.px(4.0) && y >= b.top - self.px(2.0) && y <= b.bottom + self.px(2.0)).then_some((i, *id))
     }
 
     /// Index of the entry under client y of level `li`.
@@ -719,8 +815,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             let y = y_of(lparam);
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
             with_menu(|m| {
                 let Some(li) = m.level_of(hwnd) else { return };
+                let hot = m.action_at(li, x, y).map(|(i, _)| (li, i));
+                if hot != m.hot_action {
+                    let old = m.hot_action.map(|(l, _)| l);
+                    m.hot_action = hot;
+                    m.invalidate(li);
+                    if let Some(l) = old.filter(|&l| l != li) {
+                        m.invalidate(l);
+                    }
+                }
                 let i = m.hit(li, y).filter(|&i| m.levels[li].entries[i].selectable());
                 m.select(li, i);
                 // Hovering another entry closes a submenu hanging from this level…
@@ -752,9 +858,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             let y = y_of(lparam);
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
             with_menu(|m| {
                 if let Some(li) = m.level_of(hwnd) {
-                    if let Some(i) = m.hit(li, y) {
+                    if let Some((_, id)) = m.action_at(li, x, y) {
+                        m.finish(Some(Picked::Id(id)));
+                    } else if let Some(i) = m.hit(li, y) {
                         m.activate(li, i);
                     }
                 }
@@ -866,6 +975,7 @@ pub fn track(entries: Vec<Entry>, at: POINT, palette: Palette) -> Option<Picked>
         image_list,
         pending_open: None,
         painted: false,
+        hot_action: None,
     };
     crate::util::trace("menu: factories", t);
     let root = menu.create_level(entries, at, None, None)?;
@@ -926,6 +1036,18 @@ pub fn test_open(label: &str) {
             m.open_child(0, i);
         }
     });
+}
+
+/// Client point (of the root window) of its first group-title button
+/// (self-checks).
+pub fn test_action_point() -> Option<POINT> {
+    with_menu(|m| {
+        let lv = m.levels.first()?;
+        let i = lv.entries.iter().position(|e| e.action.is_some())?;
+        let b = m.action_rect(lv.width, lv.tops[i] - lv.scroll);
+        Some(POINT { x: ((b.left + b.right) / 2.0) as i32, y: ((b.top + b.bottom) / 2.0) as i32 })
+    })
+    .flatten()
 }
 
 /// A menu is open on this thread.

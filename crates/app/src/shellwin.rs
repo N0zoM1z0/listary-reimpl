@@ -357,6 +357,9 @@ pub fn explorer_navigate(hwnd: HWND, path: &str) -> bool {
 /// box, press OK (the dialog navigates instead of closing), then restore
 /// whatever file name the user had typed.
 pub fn dialog_navigate(dlg: HWND, path: &str) -> bool {
+    if !dialog_can_open(path) {
+        return false;
+    }
     let Some(edit) = file_name_edit(dlg) else { return false };
     // SAFETY: cross-process WM_GETTEXT/WM_SETTEXT are marshalled by the system.
     unsafe {
@@ -380,6 +383,14 @@ pub fn dialog_navigate(dlg: HWND, path: &str) -> bool {
         SendMessageW(edit, WM_SETTEXT, WPARAM(0), LPARAM(o.pcwstr().0 as isize));
         ok
     }
+}
+
+/// Whether a file dialog can show `path`. Quick Access / Home cannot
+/// (Windows answers "catastrophic failure" in a message box), whatever
+/// form the path takes.
+pub fn dialog_can_open(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    !["{679f85cb-0220-4080-b29b-5540cc05aab6}", "{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"].iter().any(|clsid| p.contains(clsid))
 }
 
 /// Put `name` in a file dialog's file-name box and confirm (open/save a file).
@@ -459,10 +470,47 @@ fn run_command_line(cmd: &str) -> bool {
 pub fn current_folder(hwnd: HWND) -> Option<String> {
     match classify(hwnd) {
         WindowKind::Explorer => explorer_folder_of(hwnd),
+        WindowKind::FileDialog => dialog_folder(hwnd),
         WindowKind::App(app) => fileapps::current_folder(hwnd, app),
         WindowKind::Desktop => dirs_desktop(),
         _ => None,
     }
+}
+
+/// Folder shown by a common file dialog: its address bar (a toolbar whose
+/// text is "Address: C:\\…", localised) — nothing for places that are not
+/// folders (This PC, libraries).
+pub fn dialog_folder(dlg: HWND) -> Option<String> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::Win32::Foundation::BOOL {
+        // SAFETY: lp is the &mut Option below.
+        let out = unsafe { &mut *(lp.0 as *mut Option<String>) };
+        if class_name(hwnd) == "ToolbarWindow32" {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: buffer sized as passed.
+            let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if let Some(path) = address_path(&text) {
+                *out = Some(path);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut out: Option<String> = None;
+    // SAFETY: callback used only during the call.
+    unsafe {
+        let _ = EnumChildWindows(dlg, Some(cb), LPARAM(&mut out as *mut _ as isize));
+    }
+    out.filter(|p| std::path::Path::new(p).is_dir())
+}
+
+/// The path in an address-bar caption ("地址: D:\\x" → "D:\\x").
+fn address_path(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once(": ")?;
+    let rest = rest.trim();
+    let b = rest.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    (drive || rest.starts_with("\\\\")).then(|| rest.to_string())
 }
 
 fn dirs_desktop() -> Option<String> {

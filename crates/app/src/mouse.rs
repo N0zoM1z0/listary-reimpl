@@ -4,7 +4,10 @@
 //! ```text
 //!   Search…                     → the one-line search over the window
 //!   ─────
-//!   favorites, Desktop, Downloads, Documents, Pictures   (folders open ▸)
+//!   Favorites               ☆   ☆ adds this folder (★: it is one; edit)
+//!   Quick Access, This PC, Desktop, Documents, Downloads, your own
+//!                               (folders open ▸ into their subfolders)
+//!   ─────
 //!   History ▸                   recent folders
 //!   Open folders                folders open in Explorer / file apps
 //!   ─────
@@ -171,23 +174,6 @@ fn folder_entry(path: &str) -> Entry {
     Entry::folder(name, path).with_hint(parent)
 }
 
-fn known_folders() -> Vec<Entry> {
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    ["Desktop", "Downloads", "Documents", "Pictures"]
-        .iter()
-        .map(|n| (n.to_string(), format!(r"{home}\{n}")))
-        .filter(|(_, p)| std::path::Path::new(p).is_dir())
-        .map(|(n, p)| Entry::folder(n, p))
-        .collect()
-}
-
-/// Favorites (and the common folders) as menu entries.
-pub fn favorite_entries(shared: &crate::app::Shared) -> Vec<Entry> {
-    let mut out: Vec<Entry> = shared.settings.read().unwrap().favorites.iter().map(|f| Entry::folder(f.name.clone(), f.path.clone()).with_hint("\u{2605}")).collect();
-    out.extend(known_folders());
-    out
-}
-
 /// Recently used folders.
 pub fn history_entries(shared: &crate::app::Shared, n: usize) -> Vec<Entry> {
     let recent: Vec<String> = shared.history.lock().unwrap().recent_folders(n).iter().map(|p| p.path.clone()).collect();
@@ -223,7 +209,7 @@ const OPTIONS: u32 = 4;
 /// The double-click menu's entries for `target` (whose folder is `folder`).
 pub fn menu_entries(shared: &crate::app::Shared, target: HWND, folder: Option<&str>) -> Vec<Entry> {
     let mut entries = vec![Entry::item("Search…", popupmenu::GLYPH_SEARCH, SEARCH), Entry::separator()];
-    entries.extend(favorite_entries(shared));
+    entries.extend(crate::favorites::entries(shared, folder, !target.0.is_null() && shellwin::classify(target).is_dialog()));
     entries.push(Entry::separator());
     entries.push(Entry::submenu("History", popupmenu::GLYPH_HISTORY, history_entries(shared, 15)));
     let open = open_folder_entries(target);
@@ -263,6 +249,13 @@ fn show_menu(target: HWND, pt: POINT) {
             crate::actions::copy_to_clipboard(owner, &here);
         }
         Some(Picked::Id(OPTIONS)) => post(owner, WM_COMMAND, crate::tray::CMD_OPTIONS as usize, 0),
+        Some(Picked::Id(crate::favorites::ADD)) => {
+            crate::favorites::add_or_edit(&shared, &here);
+            // SAFETY: back to the folder window.
+            unsafe {
+                let _ = SetForegroundWindow(target);
+            }
+        }
         Some(Picked::Path(path)) => {
             // SAFETY: hand the foreground back before navigating.
             unsafe {

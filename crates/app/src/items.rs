@@ -47,7 +47,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(kind: Kind, title: impl Into<String>, subtitle: impl Into<String>, target: impl Into<String>) -> Item {
+    pub(crate) fn new(kind: Kind, title: impl Into<String>, subtitle: impl Into<String>, target: impl Into<String>) -> Item {
         Item {
             kind,
             title: title.into(),
@@ -224,8 +224,9 @@ pub fn display_name(name: &str) -> &str {
 fn favorites(q: &str, ctx: &Context<'_>, out: &mut Vec<Item>) {
     let m = Matcher::new(q, MatcherKind::Fuzzy);
     for f in &ctx.settings.favorites {
-        if let Some(hit) = m.find(&f.name) {
-            let mut it = Item::new(Kind::Favorite, f.name.clone(), f.path.clone(), f.path.clone());
+        let name = f.display_name();
+        if let Some(hit) = m.find(&name) {
+            let mut it = Item::new(Kind::Favorite, name, f.path.clone(), lr_settings::model::shell_form(&f.path));
             it.highlight = hit.ranges;
             it.score = hit.score as i64;
             out.push(it);
@@ -234,8 +235,9 @@ fn favorites(q: &str, ctx: &Context<'_>, out: &mut Vec<Item>) {
 }
 
 fn recent(ctx: &Context<'_>, out: &mut Vec<Item>) {
-    for f in &ctx.settings.favorites {
-        out.push(Item::new(Kind::Favorite, f.name.clone(), f.path.clone(), f.path.clone()));
+    // The user's own favorites (the built-in places are in the menus).
+    for f in ctx.settings.favorites.iter().filter(|f| !f.is_default()) {
+        out.push(Item::new(Kind::Favorite, f.display_name(), f.path.clone(), lr_settings::model::shell_form(&f.path)));
     }
     for p in ctx.history.recent_folders(8) {
         let name = p.path.rsplit(['\\', '/']).find(|s| !s.is_empty()).unwrap_or(&p.path).to_string();

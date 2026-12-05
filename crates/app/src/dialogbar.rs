@@ -395,7 +395,7 @@ fn show_menu(part: Part) {
     use crate::popupmenu::{self, Entry, Picked};
     let Some((shared, dialog, anchor)) = with_bar(|b| (b.shared.clone(), b.dialog, b.screen_rect(part))) else { return };
     let entries: Vec<Entry> = match part {
-        Part::Favorites => crate::mouse::favorite_entries(&shared),
+        Part::Favorites => crate::favorites::entries(&shared, shellwin::current_folder(dialog).as_deref(), true),
         Part::History => {
             let mut v = vec![Entry::header("Folders")];
             v.extend(crate::mouse::history_entries(&shared, 10));
@@ -418,8 +418,18 @@ fn show_menu(part: Part) {
     };
     let palette = crate::app::palette_for(shared.settings.read().unwrap().appearance.theme);
     match popupmenu::track(entries, POINT { x: anchor.left, y: anchor.bottom + 4 }, palette) {
+        Some(Picked::Id(crate::favorites::ADD)) => {
+            if let Some(here) = shellwin::current_folder(dialog) {
+                crate::favorites::add_or_edit(&shared, &here);
+            }
+            // SAFETY: back to the dialog.
+            unsafe {
+                let _ = SetForegroundWindow(dialog);
+            }
+        }
         Some(Picked::Path(path)) => {
-            let is_folder = std::path::Path::new(&path).is_dir();
+            // This PC / Quick Access are places to go to, not files to pick.
+            let is_folder = lr_settings::model::is_shell_path(&path) || std::path::Path::new(&path).is_dir();
             if !deliver(&shared, dialog, &path, is_folder) {
                 log(&format!("dialog bar: could not send {path} to the dialog"));
             }

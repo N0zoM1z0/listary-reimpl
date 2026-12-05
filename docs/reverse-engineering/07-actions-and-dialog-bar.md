@@ -102,3 +102,48 @@ first click hit empty space is asked through UI Automation at once
 (`ElementFromPoint` → the list itself, `UIItemsView`, rather than an item)
 so a double-click on a folder, which navigates, is never mistaken for one
 on empty space. Middle clicks are left to Explorer (new tab).
+
+## Favorites
+
+The reference keeps favorites as menu items (`Menus.Favorites`, saved as a
+diff against the defaults): `FavoriteFolderMenuItem { Id, Name, Path }`.
+Defaults (`DefaultName` localised): Quick Access
+`::{679f85cb-0220-4080-b29b-5540cc05aab6}` (Windows 10+, inserted first),
+This PC `::{20d04fe0-3aea-1069-a2d8-08002b30309d}`, My Documents
+`::{450d8fba-ad25-11d0-98a8-0800361b1103}`. A `::` path is shown as a
+plain entry; any other path as an expandable folder.
+
+Wherever the Favorites list is included in a menu (popup, toolbar), a group
+header titled "Favorite" comes first; when the menu has a "current folder"
+provider its command icon is `StarOutline` and clicking it asks
+`AddFavoriteWindow` (Name, Path; name defaults to the folder's display
+name) and appends the folder. The Options page "Menu"
+(`FavoritesOptionsViewModel`) edits the tree: add folder / command /
+submenu, remove, drag to reorder.
+
+listary-reimpl (`favorites.rs`): the same defaults and ids (so an imported
+profile's deletions and renames of them apply) plus Desktop and Downloads
+(`shell:Desktop`, `shell:Downloads`); settings written before favorites
+had defaults get them once (`favorites_seeded`). Names left empty take the
+shell's localised name (此电脑, 文档…); places backed by a folder take the
+folder's own name and expand into subfolders. The title's button is ☆
+(add, with a name dialog) or ★ when the folder is a favorite already
+(rename / remove). Options → "Edit favorites…" manages the list.
+
+Windows 11 no longer parses `::{679f85cb-…}` on its own (Quick Access is
+now Home); every shell API and Explorer accept `shell:::{CLSID}`, so `::`
+paths are used in that form. A common file dialog cannot show Home at all
+— navigating it there brings up "catastrophic failure" — so Home is left
+out of the menus shown over dialogs and `dialog_navigate` refuses it. The
+current folder of a file dialog is read from its address bar (a toolbar
+captioned "Address: C:\\…", localised), which also gives dialogs the menu's
+PowerShell / Copy path entries.
+
+## Mouse wheel in the result list
+
+The reference's `SearchItemList` is a virtualising WPF `ListBox`: the
+wheel scrolls the view by items (`SystemParameters.WheelScrollLines`, 3 by
+default) without touching the selection; hovering selects only when the
+mouse really moves. listary-reimpl scrolls one row per notch (finer for a
+list of eight rows), adds up partial deltas from precision touchpads, keeps
+the selection and highlights the row under the mouse.

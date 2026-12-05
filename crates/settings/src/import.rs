@@ -240,8 +240,21 @@ pub fn import_listary(settings_dir: &Path, settings: &mut Settings, history: &mu
         }
     }
 
-    // Favorites (only user insertions exist).
-    for item in diff(path_of(&prefs, &["Menus", "Favorites"])).insertions {
+    // Favorites: the defaults share ids, so deletions and renames apply;
+    // then the user's own folders.
+    let d = diff(path_of(&prefs, &["Menus", "Favorites"]));
+    settings.favorites.retain(|f| !d.deletions.contains(&f.id.to_lowercase()));
+    for (id, props) in &d.updates {
+        if let Some(f) = settings.favorites.iter_mut().find(|f| f.id.eq_ignore_ascii_case(id)) {
+            if let Some(n) = get_str(props, "Name") {
+                f.name = n;
+            }
+            if let Some(p) = get_str(props, "Path") {
+                f.path = p;
+            }
+        }
+    }
+    for item in d.insertions {
         if let Some(path) = get_str(item, "Path") {
             let name = get_str(item, "Name").filter(|n| !n.is_empty()).unwrap_or_else(|| path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string());
             let id = get_str(item, "Id").unwrap_or_else(|| format!("fav-{}", settings.favorites.len()));
@@ -353,7 +366,7 @@ mod tests {
             },
             "FolderPriority": { "Insertions": [{ "Folder": "C:\\Windows", "Priority": "Low" }] }
           },
-          "Menus": { "Favorites": { "Insertions": [{ "Id": "f1", "Name": "", "Path": "D:\\Work" }] } },
+          "Menus": { "Favorites": { "Insertions": [{ "Id": "f1", "Name": "", "Path": "D:\\Work" }], "Deletions": ["FFAB8ECB-899A-47C0-9C0D-0BC3F7F26D6C"], "Updates": [{ "Id": "75864775-974B-4763-A9CE-3A3560323666", "UpdatedProperties": { "Name": "Home" } }] } },
           "WebSearch": { "Items": { "Insertions": [{ "Keyword": "ddg", "Url": "https://duckduckgo.com/?q={query}", "Title": "DuckDuckGo" }] } },
           "Commands": { "Items": { "Insertions": [{ "Keyword": "code", "Path": "code.exe", "Parameter": "{query}" }] } }
         }"#;
@@ -372,7 +385,10 @@ mod tests {
         assert_eq!(s.filter("doc").unwrap().extensions, "md;txt");
         let p = s.filter("proj").unwrap();
         assert_eq!((p.search_for_files, p.modified_within_days, p.search_in_folders.as_str()), (false, Some(7), "D:\\Projects"));
-        assert_eq!(s.favorites[0].name, "Work");
+        // Defaults: This PC deleted, Quick Access renamed; then the user's folder.
+        assert_eq!(s.favorites[0].name, "Home");
+        assert!(!s.favorites.iter().any(|f| f.path == crate::model::THIS_PC));
+        assert_eq!(s.favorites.last().unwrap().name, "Work");
         assert_eq!(s.web_search("ddg").unwrap().title, "DuckDuckGo");
         assert_eq!(s.command("code").unwrap().parameters, "{query}");
         assert_eq!(s.index.folder_priorities[0].priority, PriorityLevel::Low);

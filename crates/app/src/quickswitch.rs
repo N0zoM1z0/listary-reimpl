@@ -151,7 +151,8 @@ pub fn show_menu(shared: &Shared, dlg: HWND) {
     }
     entries.extend(open);
     entries.push(Entry::separator());
-    entries.extend(crate::mouse::favorite_entries(shared));
+    let here = shellwin::current_folder(dlg);
+    entries.extend(crate::favorites::entries(shared, here.as_deref(), true));
     entries.push(Entry::separator());
     entries.push(Entry::submenu("History", popupmenu::GLYPH_HISTORY, crate::mouse::history_entries(shared, 15)));
     let mut r = RECT::default();
@@ -166,9 +167,21 @@ pub fn show_menu(shared: &Shared, dlg: HWND) {
     unsafe {
         let _ = SetForegroundWindow(dlg);
     }
-    if let Some(Picked::Path(path)) = picked {
-        if shellwin::navigate(dlg, &path) {
-            crate::dialogbar::record(shared, dlg, &path, true);
+    match picked {
+        Some(Picked::Path(path)) => {
+            if shellwin::navigate(dlg, &path) {
+                crate::dialogbar::record(shared, dlg, &path, true);
+            }
         }
+        Some(Picked::Id(crate::favorites::ADD)) => {
+            if let (Some(here), Some(shared)) = (here, crate::app::with_app(|a| a.shared.clone())) {
+                crate::favorites::add_or_edit(&shared, &here);
+                // SAFETY: back to the dialog.
+                unsafe {
+                    let _ = SetForegroundWindow(dlg);
+                }
+            }
+        }
+        _ => {}
     }
 }

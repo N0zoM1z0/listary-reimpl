@@ -23,6 +23,7 @@ names the tool or test that checks the behaviour.
 | | Web searches with keywords (`g`, `b`, `wiki`, …) | done | `items::tests` |
 | | Commands (`cmd`, `cmda`, `psh`, `hosts`, `mkdir`, `touch`, `..`, `opt`, `rebuild`, …) | done | `items::tests` |
 | | Favorites, recent folders on empty query | done | `--screenshot` |
+| | Mouse wheel: one row per notch, touchpad steps accumulate, selection kept | done | `--selftest-dialog` (wheel) |
 | | Ranking with usage history (frecency + previous picks) | done | `history::tests` |
 | | Open, reveal (Ctrl+Enter), run as admin (Shift+Enter), copy path (Ctrl+Shift+C) | done | manual |
 | | Action mode (→ / right click): built-in and user actions, Windows context menu read in the background | done | `items::tests::actions`, `--screenshot-launcher --actions` |
@@ -31,6 +32,7 @@ names the tool or test that checks the behaviour.
 | | Auto Quick Switch for new dialogs | done | same navigation path |
 | | Type-to-search in Explorer / file dialogs: one-line bar in the window's corner, results above | done | `--screenshot-launcher --compact` |
 | | Double-click empty space in a folder: Listary menu (search, favorites, history, open folders, PowerShell, copy path) | done | `--selftest-dialog` (empty space vs item hit test) |
+| | Favorites: reference defaults (Quick Access, This PC, Documents; same ids) + Desktop, Downloads; ☆ on the menus' Favorites title adds the current folder (name dialog), ★ edits / removes; manager in Options; shell places opened by `shell:::{CLSID}` | done | `--selftest-dialog` (☆ → dialog → saved, This PC in a dialog), `model::tests::seeds_default_favorites_once`, `import::tests` |
 | | Open folder results in the window the launcher was summoned over | done | manual |
 | | Third-party file managers (Total Commander, Directory Opus, configurable) | done (command-line templates) | `model::tests::integration_templates` |
 | | File-app adapters: Files, OneCommander (UI Automation; folders feed Quick Switch), WPS file dialog (UIA), WinRAR / Explzh extract dialogs (Win32) | done (native, no plugin host) | `scripts/selftest-fileapps.sh` against stand-in windows; real apps not tested here |

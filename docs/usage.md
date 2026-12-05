@@ -42,17 +42,30 @@ own).
 In Explorer or a file dialog, just start typing to search: a one-line
 search bar opens in the window's bottom-right corner, results open above
 it; folder results open in that window. **Double-click empty space** in a
-folder for the Listary menu: Search…, favorites, History, open folders,
+folder for the Listary menu: Search…, Favorites, History, open folders,
 Open PowerShell here, Copy folder path. Folders in these menus expand into
 their subfolders (hover or →), so you can walk down a tree; ↑ ↓, Enter,
 ← / Esc and first letters work as in any menu. The dialog bar's ★ 🕒 📂
 and Ctrl+G use the same menus.
 
+**Favorites** come first in those menus: Quick Access (Home), This PC,
+Desktop, Documents, Downloads to begin with, then your own. The ☆ on the
+right of the menu's "Favorites" title adds the folder the menu was opened
+over (you name it); ★ there means it is a favorite already — click it to
+rename or remove it. Options → "Edit favorites…" adds folders, renames,
+removes, reorders and restores the defaults. Favorites are also found by
+name in the launcher. File dialogs cannot show Quick Access / Home, so it
+is left out of the menus over them.
+
+In the launcher the mouse wheel scrolls the list one row per notch
+(touchpad scrolling adds up to rows); the selection stays where it is,
+and the row under the mouse is the one a click opens.
+
 **File dialogs** (a browser's upload dialog, Open / Save As of any program):
 a search bar sits under the dialog. Its search field finds files anywhere:
 a folder result moves the dialog there, a file result is put into the
-dialog and confirmed — the browser uploads it. ★ favorites and common
-folders, 🕒 recent folders and the files last picked in this program, 📂
+dialog and confirmed — the browser uploads it. ★ favorites (☆ on the
+title adds the dialog's folder), 🕒 recent folders and the files last picked in this program, 📂
 folders open in Explorer. (Options → "Search bar under file dialogs".) In a file dialog **Ctrl+G** shows open Explorer folders,
 favorites and recent folders; new file dialogs jump to the current Explorer
 folder automatically (Options → "Jump new file dialogs…").

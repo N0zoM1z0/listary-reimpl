@@ -251,12 +251,20 @@ pub fn run() -> bool {
 
             // SAFETY: plain query.
             let under = unsafe { WindowFromPoint(windows::Win32::Foundation::POINT { x: bx, y: by }) };
-            let blank = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::is_blank_at(a, bx, by));
-            let ct = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::control_type_at(a, bx, by));
-            rep.check(crate::mouse::is_item_view(under) && blank == Some(true), &format!("empty space of the file list counts as blank ({blank:?}, control type {ct:?})"));
-            let key = dlg.0 as isize;
-            let item = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::first_item_center(a, key).and_then(|(x, y)| crate::uia::is_blank_at(a, x, y).map(|b| (x, y, b))));
-            rep.check(item.is_some_and(|(_, _, b)| !b), &format!("an item of the file list does not ({item:?})"));
+            // SAFETY: plain query.
+            let ours = under == view || unsafe { IsChild(dlg, under).as_bool() };
+            if !ours {
+                // Another window (the user's) covers the dialog there: screen
+                // hit tests would test that window.
+                rep.note(&format!("hit tests skipped: another window ({}) covers the test dialog", shellwin::class_name(under)));
+            } else {
+                let blank = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::is_blank_at(a, bx, by));
+                let ct = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::control_type_at(a, bx, by));
+                rep.check(crate::mouse::is_item_view(under) && blank == Some(true), &format!("empty space of the file list counts as blank ({blank:?}, control type {ct:?})"));
+                let key = dlg.0 as isize;
+                let item = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::first_item_center(a, key).and_then(|(x, y)| crate::uia::is_blank_at(a, x, y).map(|b| (x, y, b))));
+                rep.check(item.is_some_and(|(_, _, b)| !b), &format!("an item of the file list does not ({item:?})"));
+            }
 
 
         } else {
@@ -271,6 +279,25 @@ pub fn run() -> bool {
             t.iter().any(|s| s.to_lowercase().contains(&sub_s.to_lowercase())).then_some(t)
         });
         rep.check(moved && address.is_some(), &format!("dialog moved to {sub_s}"));
+
+        // 3b. The dialog's folder (from its address bar), and favorites: the
+        // menu's Favorites title has ☆; it adds the folder with a name.
+        let here = wait(Duration::from_secs(3), || shellwin::current_folder(dlg).filter(|f| f.eq_ignore_ascii_case(&sub_s)));
+        rep.check(here.is_some(), &format!("current folder of the dialog read ({:?})", shellwin::current_folder(dlg)));
+        favorites_check(&mut rep, &shared, &sub_s);
+
+        // 3c. This PC (a place, not a folder). Quick Access / Home is never
+        // sent to a file dialog (they cannot show it: "catastrophic
+        // failure"): checked without touching the dialog.
+        let shown = crate::favorites::resolve(lr_settings::model::THIS_PC).1.unwrap_or_default();
+        let went = shellwin::navigate(dlg, &lr_settings::model::shell_form(lr_settings::model::THIS_PC));
+        let address = wait(Duration::from_secs(5), || window_texts(dlg, "ToolbarWindow32").into_iter().find(|t| !shown.is_empty() && t.contains(&shown)));
+        rep.check(went && address.is_some(), &format!("dialog went to This PC ({shown}: {address:?})"));
+        let qa = lr_settings::model::shell_form(lr_settings::model::QUICK_ACCESS);
+        let offered = crate::favorites::entries(&shared, Some(&sub_s), true).iter().any(|e| matches!(&e.kind, crate::popupmenu::Kind::File(p) if p.eq_ignore_ascii_case(&qa)));
+        rep.check(!shellwin::dialog_can_open(&qa) && !offered, "Quick Access is kept out of file dialogs (menus and navigation)");
+        let back = shellwin::navigate(dlg, &sub_s) && wait(Duration::from_secs(5), || shellwin::current_folder(dlg).filter(|f| f.eq_ignore_ascii_case(&sub_s))).is_some();
+        rep.check(back, "and back to the test folder");
 
         // 4. Search field → launcher bound to the dialog → file into the dialog.
         crate::dialogbar::open_search();
@@ -292,6 +319,16 @@ pub fn run() -> bool {
         let app = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let remembered = shared.history.lock().unwrap().dialog_files_of(&app, 10).iter().any(|f| f.path.eq_ignore_ascii_case(&file_s));
         rep.check(remembered, &format!("remembered in the History menu of {app}"));
+        let places = shared.history.lock().unwrap().recent_folders(50).iter().any(|p| lr_settings::model::is_shell_path(&p.path));
+        rep.check(!places, "This PC / Quick Access are not kept as recent folders");
+
+        // 6. The launcher's wheel: one row per notch; touchpad steps add up;
+        // the selection stays.
+        let steps = crate::app::test_wheel(20, &[-120, -120, -40, -40, -40, 120, -120 * 30]);
+        let scrolls: Vec<usize> = steps.iter().map(|s| s.0).collect();
+        let last = *scrolls.last().unwrap_or(&0);
+        let ok = scrolls.get(..6) == Some(&[1, 2, 2, 2, 3, 2][..]) && last > 3 && steps.iter().all(|s| s.1 == 0);
+        rep.check(ok, &format!("launcher wheel scrolls one row per notch ({scrolls:?})"));
         Some(())
     })();
     if result.is_none() {
@@ -306,4 +343,60 @@ pub fn run() -> bool {
     }
     println!("{}", if rep.ok { "file dialog integration passed" } else { "file dialog integration FAILED" });
     rep.ok
+}
+
+/// The Favorites title's ☆ → "Add to favorites" (named) → listed, ★ now.
+fn favorites_check(rep: &mut Report, shared: &Arc<Shared>, folder: &str) {
+    use crate::popupmenu::{self, Kind, Picked};
+    let entries = crate::favorites::entries(shared, Some(folder), false);
+    let star = entries.first().and_then(|e| e.action.as_ref()).map(|a| a.1);
+    rep.check(star == Some(popupmenu::GLYPH_STAR), "the menu's Favorites title has ☆ (add this folder)");
+    let defaults = entries.iter().filter(|e| matches!(e.kind, Kind::Folder(_) | Kind::File(_))).map(|e| e.label.clone()).collect::<Vec<_>>();
+    rep.check(defaults.len() >= 5, &format!("default favorites listed ({})", defaults.join(", ")));
+
+    // Click the ☆ (the menu's own mouse handling).
+    unsafe extern "system" fn click_star(_h: HWND, _m: u32, id: usize, _t: u32) {
+        let root = crate::popupmenu::open_windows().first().copied();
+        if let (Some(root), Some(pt), true) = (root, crate::popupmenu::test_action_point(), crate::popupmenu::painted()) {
+            let lp = windows::Win32::Foundation::LPARAM((((pt.y as u16 as u32) << 16) | pt.x as u16 as u32) as isize);
+            // SAFETY: posting to our own menu window; stop this timer.
+            unsafe {
+                let _ = PostMessageW(root, WM_MOUSEMOVE, windows::Win32::Foundation::WPARAM(0), lp);
+                let _ = PostMessageW(root, WM_LBUTTONUP, windows::Win32::Foundation::WPARAM(0), lp);
+                let _ = KillTimer(None, id);
+            }
+        }
+    }
+    // SAFETY: thread timer serviced by the menu loop.
+    unsafe {
+        SetTimer(None, 0, 50, Some(click_star));
+    }
+    popupmenu::set_invisible(true);
+    let picked = popupmenu::track(entries, windows::Win32::Foundation::POINT { x: 200, y: 200 }, crate::app::palette_for(lr_settings::model::Theme::Light));
+    popupmenu::set_invisible(false);
+    rep.check(picked == Some(Picked::Id(crate::favorites::ADD)), &format!("clicking ☆ asks to add the folder ({picked:?})"));
+
+    // The name dialog: type a name, OK.
+    unsafe extern "system" fn confirm(_h: HWND, _m: u32, id: usize, _t: u32) {
+        if let Some(d) = crate::favorites::dialog_window() {
+            crate::favorites::test_set_name("Probe favorite");
+            // SAFETY: posting to our own window; stop this timer.
+            unsafe {
+                let _ = PostMessageW(d, WM_COMMAND, windows::Win32::Foundation::WPARAM(IDOK.0 as usize), windows::Win32::Foundation::LPARAM(0));
+                let _ = KillTimer(None, id);
+            }
+        }
+    }
+    // SAFETY: thread timer serviced by the dialog loop.
+    unsafe {
+        SetTimer(None, 0, 50, Some(confirm));
+    }
+    crate::favorites::add_or_edit(shared, folder);
+    let added = shared.settings.read().unwrap().favorites.iter().any(|f| f.name == "Probe favorite" && f.path.eq_ignore_ascii_case(folder));
+    let saved = shared.store.load_settings().map(|s| s.favorites.iter().any(|f| f.name == "Probe favorite")).unwrap_or(false);
+    rep.check(added && saved, "named \"Probe favorite\" in the dialog: added and saved");
+    let again = crate::favorites::entries(shared, Some(folder), false);
+    let listed = again.iter().any(|e| e.label == "Probe favorite" && matches!(&e.kind, Kind::Folder(p) if p.eq_ignore_ascii_case(folder)));
+    let filled = again.first().and_then(|e| e.action.as_ref()).map(|a| a.1) == Some(popupmenu::GLYPH_STAR_FILLED);
+    rep.check(listed && filled, "listed under Favorites, and the title shows ★ for this folder");
 }

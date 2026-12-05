@@ -17,7 +17,13 @@ pub struct Settings {
     pub search_filters: Vec<SearchFilter>,
     pub web_searches: Vec<WebSearch>,
     pub commands: Vec<Command>,
+    /// Folders shown first in the Listary menus (double-click, the file
+    /// dialog bar's ★, Ctrl+G) and found by name in the launcher.
     pub favorites: Vec<Favorite>,
+    /// The default favorites have been added (settings written before they
+    /// existed get them once).
+    #[serde(default)]
+    pub favorites_seeded: bool,
     /// Third-party file managers Quick Switch and type-to-search can drive.
     pub integrations: Vec<FileManagerIntegration>,
     /// Built-in adapters for file apps without a command line (UI Automation / dialog controls).
@@ -335,11 +341,76 @@ pub struct Command {
     pub builtin: Option<String>,
 }
 
+/// A favorite folder. `path` is a file-system path or a shell location
+/// (`::{CLSID}` as the reference stores This PC / Quick Access, or
+/// `shell:Downloads`); an empty `name` means the shell's own (localised)
+/// name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Favorite {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub path: String,
+}
+
+pub const QUICK_ACCESS: &str = "::{679f85cb-0220-4080-b29b-5540cc05aab6}";
+pub const THIS_PC: &str = "::{20d04fe0-3aea-1069-a2d8-08002b30309d}";
+pub const MY_DOCUMENTS: &str = "::{450d8fba-ad25-11d0-98a8-0800361b1103}";
+
+/// The reference's default favorites (same ids, so its `Deletions` /
+/// `Updates` apply on import) plus Desktop and Downloads.
+pub fn default_favorites() -> Vec<Favorite> {
+    let f = |id: &str, path: &str| Favorite { id: id.into(), name: String::new(), path: path.into() };
+    vec![
+        f("75864775-974b-4763-a9ce-3a3560323666", QUICK_ACCESS),
+        f("ffab8ecb-899a-47c0-9c0d-0bc3f7f26d6c", THIS_PC),
+        f("lr-fav-desktop", "shell:Desktop"),
+        f("4a57b0a8-7b52-45d1-8008-7b3f2fe387e3", MY_DOCUMENTS),
+        f("lr-fav-downloads", "shell:Downloads"),
+    ]
+}
+
+impl Favorite {
+    /// A shell location rather than a plain path.
+    pub fn is_shell(&self) -> bool {
+        is_shell_path(&self.path)
+    }
+
+    /// One of the built-in defaults.
+    pub fn is_default(&self) -> bool {
+        default_favorites().iter().any(|d| d.id.eq_ignore_ascii_case(&self.id))
+    }
+
+    /// The name to show: the user's, else a built-in name for the known
+    /// shell locations (the app replaces these with the shell's localised
+    /// names), else the last path component.
+    pub fn display_name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let p = self.path.to_ascii_lowercase();
+        let known = [(QUICK_ACCESS, "Quick Access"), (THIS_PC, "This PC"), (MY_DOCUMENTS, "Documents"), ("shell:desktop", "Desktop"), ("shell:downloads", "Downloads")];
+        if let Some((_, n)) = known.iter().find(|(k, _)| *k == p) {
+            return n.to_string();
+        }
+        let trimmed = self.path.trim_end_matches(['\\', '/']);
+        match trimmed.rsplit(['\\', '/']).next() {
+            Some(last) if !last.is_empty() && !trimmed.ends_with(':') => last.to_string(),
+            _ => self.path.clone(),
+        }
+    }
+}
+
+/// `::{CLSID}…` or `shell:…`.
+pub fn is_shell_path(path: &str) -> bool {
+    path.starts_with("::") || path.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+}
+
+/// The form of a shell place every shell API and Explorer accept:
+/// `::{CLSID}` (as the reference stores them) → `shell:::{CLSID}` (Windows
+/// 11 no longer parses `::{…}` for Quick Access / Home).
+pub fn shell_form(path: &str) -> String {
+    if path.starts_with("::") { format!("shell:{path}") } else { path.to_string() }
 }
 
 fn yes() -> bool {
@@ -357,7 +428,8 @@ impl Default for Settings {
             search_filters: default_filters(),
             web_searches: default_web_searches(),
             commands: default_commands(),
-            favorites: Vec::new(),
+            favorites: default_favorites(),
+            favorites_seeded: true,
             integrations: default_integrations(),
             file_apps: FileAppSettings::default(),
             actions: default_actions(),
@@ -523,6 +595,19 @@ pub fn default_commands() -> Vec<Command> {
 }
 
 impl Settings {
+    /// Add the default favorites to settings written before they existed
+    /// (once; removing them later sticks). True when something changed.
+    pub fn seed_favorites(&mut self) -> bool {
+        if self.favorites_seeded {
+            return false;
+        }
+        let mut defaults: Vec<Favorite> = default_favorites().into_iter().filter(|d| !self.favorites.iter().any(|f| f.id.eq_ignore_ascii_case(&d.id) || f.path.eq_ignore_ascii_case(&d.path))).collect();
+        defaults.append(&mut self.favorites);
+        self.favorites = defaults;
+        self.favorites_seeded = true;
+        true
+    }
+
     pub fn filter(&self, keyword: &str) -> Option<&SearchFilter> {
         self.search_filters.iter().find(|f| f.keyword.eq_ignore_ascii_case(keyword))
     }
@@ -543,6 +628,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeds_default_favorites_once() {
+        let mut s: Settings = serde_json::from_str(r#"{ "favorites": [{ "id": "x", "name": "Work", "path": "D:\\Work" }] }"#).unwrap();
+        assert!(!s.favorites_seeded);
+        assert!(s.seed_favorites());
+        assert_eq!(s.favorites.len(), default_favorites().len() + 1);
+        assert_eq!(s.favorites.last().unwrap().name, "Work");
+        assert_eq!(s.favorites[1].display_name(), "This PC");
+        // Removing a default sticks.
+        s.favorites.remove(0);
+        assert!(!s.seed_favorites());
+        assert_eq!(Settings::default().favorites.len(), default_favorites().len());
+        let f = Favorite { id: "y".into(), name: String::new(), path: "D:\\Work\\Shots\\".into() };
+        assert_eq!(f.display_name(), "Shots");
+        let root = Favorite { id: "z".into(), name: String::new(), path: "E:\\".into() };
+        assert_eq!(root.display_name(), "E:\\");
+    }
 
     #[test]
     fn action_placeholders() {

@@ -18,6 +18,7 @@ const ID_SAVE: usize = 1;
 const ID_CANCEL: usize = 2;
 const ID_IMPORT: usize = 3;
 const ID_FILE: usize = 4;
+const ID_FAVORITES: usize = 5;
 const ID_CHECK0: usize = 100;
 
 const CHECKS: [&str; 12] = [
@@ -109,7 +110,7 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             s(560),
-            s(732),
+            s(766),
             None,
             None,
             instance,
@@ -184,10 +185,13 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
         ctl(w!("STATIC"), "(e.g. Ctrl+Alt+F; empty = none)", 0, 360, y0 + 72, 180, 20, 0);
         ctl(w!("STATIC"), "Max file results:", 0, 16, y0 + 106, 130, 20, 0);
         let max_results = ctl(w!("EDIT"), &settings.search.max_results.to_string(), (ES_NUMBER | ES_AUTOHSCROLL) as u32, 150, y0 + 102, 80, 24, 0);
-        ctl(w!("STATIC"), "Extra folders to index (one per line):", 0, 16, y0 + 138, 400, 20, 0);
+        ctl(w!("STATIC"), "Favorites:", 0, 16, y0 + 140, 130, 20, 0);
+        ctl(w!("BUTTON"), "Edit favorites…", 0, 150, y0 + 134, 140, 28, ID_FAVORITES);
+        ctl(w!("STATIC"), &format!("({} in the Listary menus)", settings.favorites.len()), 0, 300, y0 + 140, 230, 20, 0);
+        ctl(w!("STATIC"), "Extra folders to index (one per line):", 0, 16, y0 + 172, 400, 20, 0);
         let folders_text = settings.index.custom_folders.iter().map(|c| c.path.clone()).collect::<Vec<_>>().join("\r\n");
-        let folders = ctl(w!("EDIT"), &folders_text, (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL.0, 16, y0 + 160, 515, 90, 0);
-        let yb = y0 + 266;
+        let folders = ctl(w!("EDIT"), &folders_text, (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL.0, 16, y0 + 194, 515, 90, 0);
+        let yb = y0 + 300;
         ctl(w!("BUTTON"), "Import Listary settings", 0, 16, yb, 170, 28, ID_IMPORT);
         ctl(w!("BUTTON"), "Open settings file", 0, 196, yb, 140, 28, ID_FILE);
         ctl(w!("BUTTON"), "Save", BS_DEFPUSHBUTTON as u32, 350, yb, 85, 28, ID_SAVE);
@@ -198,7 +202,7 @@ pub fn show(owner: HWND, shared: Arc<Shared>) {
     }
 }
 
-fn message_font() -> HFONT {
+pub(crate) fn message_font() -> HFONT {
     // SAFETY: plain system query + font creation.
     unsafe {
         let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
@@ -289,6 +293,12 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                             let _ = DestroyWindow(hwnd);
                         }
                         crate::app::open_options(owner);
+                    }
+                }
+                ID_FAVORITES => {
+                    let st = STATE.with(|st| st.borrow().as_ref().map(|s| (s.owner, s.shared.clone())));
+                    if let Some((owner, shared)) = st {
+                        crate::favorites::manage(owner, shared);
                     }
                 }
                 ID_FILE => {

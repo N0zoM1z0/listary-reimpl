@@ -51,6 +51,10 @@ fn same_path(a: &str, b: &str) -> bool {
 
 impl History {
     pub fn record_open(&mut self, path: &str, is_folder: bool, now: u64) {
+        // This PC / Quick Access are places, not folders to remember.
+        if crate::model::is_shell_path(path) {
+            return;
+        }
         match self.paths.iter_mut().find(|p| same_path(&p.path, path)) {
             Some(p) => {
                 p.count = p.count.saturating_add(1);

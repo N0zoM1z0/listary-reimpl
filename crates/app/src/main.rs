@@ -25,6 +25,8 @@ mod app;
 #[cfg(windows)]
 mod dialogbar;
 #[cfg(windows)]
+mod favorites;
+#[cfg(windows)]
 mod fileapps;
 #[cfg(windows)]
 mod hotkey;
