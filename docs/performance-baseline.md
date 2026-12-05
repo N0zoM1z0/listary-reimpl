@@ -63,6 +63,14 @@ Launcher UI on that machine (`--screenshot-launcher`, the real window,
 | Windows context menu, cold / warm (background thread) | 5–6 s / ~0.8 s |
 | every icon of a result page (background threads) | 0.3–0.7 s |
 
+Double-click menu (`--selftest-dialog`, `LR_TRACE=1`): double-click on
+empty space → menu drawn in 80–95 ms once the app has warmed up (UI
+Automation hit test ~10 ms, entries ~20–30 ms from the cached folder
+list, window ~15 ms, first paint ~40 ms). Cold, before these fixes:
+0.75–2.5 s (UI Automation start-up, asking Explorer for open folders,
+reading special-folder icons, and taking the foreground — the menu now
+never activates, like the system's menus).
+
 Software rendering instead of a Direct3D device: 56 MB instead of 83 MB
 peak private memory with the 597 k-entry index (same frame times).
 
