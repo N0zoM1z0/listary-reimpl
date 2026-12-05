@@ -14,7 +14,7 @@
 
 use crate::app::{Shared, WM_APP_DIALOG};
 use crate::shellwin;
-use crate::util::{WStr, post};
+use crate::util::post;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
@@ -39,39 +39,6 @@ impl QuickSwitch {
             self.seen.remove(0);
         }
         true
-    }
-
-    /// `(label, folder)` entries for the Ctrl+G menu; empty label = separator.
-    pub fn menu_entries(&self, shared: &Shared) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        let push = |label: String, path: String, out: &mut Vec<(String, String)>| {
-            if !out.iter().any(|(_, p)| p.eq_ignore_ascii_case(&path)) {
-                out.push((label, path));
-            }
-        };
-        for f in shellwin::open_folders() {
-            let label = match f.app {
-                Some(app) => format!("{}   ({})", f.path, app.name()),
-                None => f.path.clone(),
-            };
-            push(label, f.path, &mut out);
-        }
-        let settings = shared.settings.read().unwrap();
-        if !settings.favorites.is_empty() {
-            out.push((String::new(), String::new()));
-            for f in &settings.favorites {
-                push(format!("★ {}", f.name), f.path.clone(), &mut out);
-            }
-        }
-        let history = shared.history.lock().unwrap();
-        let recent = history.recent_folders(8);
-        if !recent.is_empty() {
-            out.push((String::new(), String::new()));
-            for p in recent {
-                push(p.path.clone(), p.path.clone(), &mut out);
-            }
-        }
-        out
     }
 }
 
@@ -151,30 +118,34 @@ pub fn auto_switch(dlg: HWND) {
     }
 }
 
-pub fn show_menu(owner: HWND, dlg: HWND, entries: &[(String, String)]) {
-    if entries.iter().all(|(l, _)| l.is_empty()) {
-        return;
+/// Ctrl+G in a file dialog: open folders, favorites, history.
+pub fn show_menu(shared: &Shared, dlg: HWND) {
+    use crate::popupmenu::{self, Entry, Picked};
+    let mut entries = vec![Entry::header("Open folders")];
+    let open = crate::mouse::open_folder_entries(dlg);
+    if open.is_empty() {
+        entries.push(Entry::disabled("No folders open in Explorer"));
     }
-    // SAFETY: menu created, tracked and destroyed here.
+    entries.extend(open);
+    entries.push(Entry::separator());
+    entries.extend(crate::mouse::favorite_entries(shared));
+    entries.push(Entry::separator());
+    entries.push(Entry::submenu("History", popupmenu::GLYPH_HISTORY, crate::mouse::history_entries(shared, 15)));
+    let mut r = RECT::default();
+    // SAFETY: plain query.
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (label, _)) in entries.iter().enumerate() {
-            if label.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            } else {
-                let t = WStr::new(label);
-                let _ = AppendMenuW(menu, MF_STRING, i + 1, t.pcwstr());
-            }
-        }
-        let mut r = RECT::default();
         let _ = GetWindowRect(dlg, &mut r);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_CENTERALIGN, (r.left + r.right) / 2, r.top + (r.bottom - r.top) / 3, 0, owner, None);
-        let _ = DestroyMenu(menu);
-        if cmd.0 > 0 {
-            if let Some((_, path)) = entries.get(cmd.0 as usize - 1) {
-                let _ = SetForegroundWindow(dlg);
-                shellwin::navigate(dlg, path);
-            }
+    }
+    let at = windows::Win32::Foundation::POINT { x: (r.left + r.right) / 2 - 160, y: r.top + (r.bottom - r.top) / 4 };
+    let palette = crate::app::palette_for(shared.settings.read().unwrap().appearance.theme);
+    let picked = popupmenu::track(entries, at, palette);
+    // SAFETY: back to the dialog either way.
+    unsafe {
+        let _ = SetForegroundWindow(dlg);
+    }
+    if let Some(Picked::Path(path)) = picked {
+        if shellwin::navigate(dlg, &path) {
+            crate::dialogbar::record(shared, dlg, &path, true);
         }
     }
 }

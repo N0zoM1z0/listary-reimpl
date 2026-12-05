@@ -24,7 +24,7 @@
 use crate::app::Shared;
 use crate::render::Palette;
 use crate::shellwin;
-use crate::util::{WStr, log};
+use crate::util::log;
 use std::cell::RefCell;
 use std::sync::Arc;
 use windows::Win32::Foundation::*;
@@ -357,65 +357,6 @@ impl Bar {
     }
 }
 
-/// A menu entry: label (empty = separator, `None` path = disabled header).
-type Entry = (String, Option<(String, bool)>);
-
-fn known_folders() -> Vec<Entry> {
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    ["Desktop", "Downloads", "Documents", "Pictures"]
-        .iter()
-        .map(|n| format!(r"{home}\{n}"))
-        .filter(|p| std::path::Path::new(p).is_dir())
-        .map(|p| (p.rsplit('\\').next().unwrap_or(&p).to_string(), Some((p, true))))
-        .collect()
-}
-
-fn menu_entries(shared: &Shared, part: Part, dialog: HWND) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
-    match part {
-        Part::Favorites => {
-            for f in &shared.settings.read().unwrap().favorites {
-                out.push((format!("\u{2605}  {}", f.name), Some((f.path.clone(), true))));
-            }
-            if !out.is_empty() {
-                out.push((String::new(), None));
-            }
-            out.extend(known_folders());
-        }
-        Part::History => {
-            let h = shared.history.lock().unwrap();
-            let app = shellwin::process_image(dialog).map(|p| p.rsplit('\\').next().unwrap_or("").to_string()).unwrap_or_default();
-            out.push(("Folders".into(), None));
-            for p in h.recent_folders(10) {
-                out.push((p.path.clone(), Some((p.path.clone(), true))));
-            }
-            let files = h.dialog_files_of(&app, 10);
-            if !files.is_empty() {
-                out.push((String::new(), None));
-                out.push((format!("Files picked in {app}"), None));
-                for f in files {
-                    let name = f.path.rsplit('\\').next().unwrap_or(&f.path).to_string();
-                    out.push((format!("{name}    {}", f.path), Some((f.path.clone(), false))));
-                }
-            }
-        }
-        Part::Folders => {
-            for f in shellwin::open_folders().into_iter().filter(|f| f.hwnd != dialog) {
-                let label = match f.app {
-                    Some(app) => format!("{}   ({})", f.path, app.name()),
-                    None => f.path.clone(),
-                };
-                out.push((label, Some((f.path, true))));
-            }
-            if out.is_empty() {
-                out.push(("No folders open in Explorer".into(), None));
-            }
-        }
-        Part::Search => {}
-    }
-    out
-}
-
 /// Move `dialog` to `folder`, or put `file` into it and confirm; remember
 /// it for the History menu.
 pub fn deliver(shared: &Shared, dialog: HWND, path: &str, is_folder: bool) -> bool {
@@ -451,37 +392,43 @@ pub fn record(shared: &Shared, dialog: HWND, path: &str, is_folder: bool) {
 }
 
 fn show_menu(part: Part) {
+    use crate::popupmenu::{self, Entry, Picked};
     let Some((shared, dialog, anchor)) = with_bar(|b| (b.shared.clone(), b.dialog, b.screen_rect(part))) else { return };
-    let entries = menu_entries(&shared, part, dialog);
-    let owner = crate::app::main_window();
-    // SAFETY: the menu is created, tracked and destroyed here; menus need
-    // their owner in the foreground (the click gave us that right).
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (label, target)) in entries.iter().enumerate() {
-            if label.is_empty() {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            } else {
-                let t = WStr::new(label);
-                let flags = if target.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
-                let _ = AppendMenuW(menu, flags, i + 1, t.pcwstr());
+    let entries: Vec<Entry> = match part {
+        Part::Favorites => crate::mouse::favorite_entries(&shared),
+        Part::History => {
+            let mut v = vec![Entry::header("Folders")];
+            v.extend(crate::mouse::history_entries(&shared, 10));
+            let app = shellwin::process_image(dialog).map(|p| p.rsplit('\\').next().unwrap_or("").to_string()).unwrap_or_default();
+            let files: Vec<(String, String)> = shared.history.lock().unwrap().dialog_files_of(&app, 10).iter().map(|f| (f.path.clone(), f.path.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default())).collect();
+            if !files.is_empty() {
+                v.push(Entry::header(format!("Files picked in {app}")));
+                for (path, dir) in files {
+                    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                    v.push(Entry::file(name, path.clone()).with_hint(dir));
+                }
             }
+            v
         }
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, anchor.left, anchor.bottom + 2, 0, owner, None).0;
-        let _ = DestroyMenu(menu);
-        cmd
+        Part::Folders => {
+            let v = crate::mouse::open_folder_entries(dialog);
+            if v.is_empty() { vec![Entry::disabled("No folders open in Explorer")] } else { v }
+        }
+        Part::Search => return,
     };
-    if cmd > 0 {
-        if let Some((_, Some((path, is_folder)))) = entries.get(cmd as usize - 1) {
-            if !deliver(&shared, dialog, path, *is_folder) {
+    let palette = crate::app::palette_for(shared.settings.read().unwrap().appearance.theme);
+    match popupmenu::track(entries, POINT { x: anchor.left, y: anchor.bottom + 4 }, palette) {
+        Some(Picked::Path(path)) => {
+            let is_folder = std::path::Path::new(&path).is_dir();
+            if !deliver(&shared, dialog, &path, is_folder) {
                 log(&format!("dialog bar: could not send {path} to the dialog"));
             }
         }
-    } else {
-        // SAFETY: menu dismissed: give the foreground back to the dialog.
-        unsafe {
-            let _ = SetForegroundWindow(dialog);
+        _ => {
+            // SAFETY: dismissed: give the foreground back to the dialog.
+            unsafe {
+                let _ = SetForegroundWindow(dialog);
+            }
         }
     }
 }

@@ -1170,8 +1170,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_APP_QUICK_SWITCH => {
             let dlg = HWND(lparam.0 as *mut _);
-            let menu_items = with_app(|a| a.qs.menu_entries(&a.shared))?;
-            run_modal(hwnd, || quickswitch::show_menu(hwnd, dlg, &menu_items));
+            let shared = with_app(|a| a.shared.clone())?;
+            run_modal(hwnd, || quickswitch::show_menu(&shared, dlg));
             Some(LRESULT(0))
         }
         WM_APP_DIALOG => {
@@ -1355,6 +1355,9 @@ pub fn run() -> windows::core::Result<()> {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--screenshot-menu") {
+        return screenshot_menu(&args, i);
+    }
     if let Some(i) = args.iter().position(|a| a == "--screenshot-launcher") {
         return screenshot_launcher(&args, i);
     }
@@ -1546,6 +1549,55 @@ fn create_launcher(shared: Arc<Shared>, hidden: bool) -> windows::core::Result<H
     APP.with(|a| *a.borrow_mut() = Some(app));
     MAIN.with(|m| m.set(hwnd.0 as isize));
     Ok(hwnd)
+}
+
+/// `--screenshot-menu <out-prefix> [--dark]`: the double-click menu (and its
+/// History submenu) drawn invisibly and captured to `<prefix>.png` /
+/// `<prefix>-sub.png`.
+fn screenshot_menu(args: &[String], at: usize) -> windows::core::Result<()> {
+    let out = args.get(at + 1).cloned().unwrap_or_else(|| "menu".into());
+    let store = Store::default_location();
+    let mut settings = store.load_settings().unwrap_or_default();
+    settings.appearance.theme = if args.iter().any(|a| a == "--dark") { Theme::Dark } else { Theme::Light };
+    let history = store.load_history().unwrap_or_default();
+    let index = IndexService::from_table(store.clone(), lr_index::FileTable::new(), String::new());
+    let shared = Arc::new(Shared::new(index, settings, history, store));
+    crate::popupmenu::set_invisible(true);
+    let folder = std::env::var("USERPROFILE").ok();
+    let entries = crate::mouse::menu_entries(&shared, HWND::default(), folder.as_deref());
+    let palette = palette_for(shared.settings.read().unwrap().appearance.theme);
+    // Capture once drawn, open History, capture it, close.
+    static OUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    *OUT.lock().unwrap() = out;
+    unsafe extern "system" fn shoot(_h: HWND, _m: u32, id: usize, _t: u32) {
+        static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let out = OUT.lock().unwrap().clone();
+        let wins = crate::popupmenu::open_windows();
+        let Some(&root) = wins.first() else { return };
+        match STEP.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let _ = crate::screenshot::capture_window(root, &format!("{out}.png"));
+                crate::popupmenu::test_open("History");
+            }
+            1 => {
+                if let Some(&sub) = wins.get(1) {
+                    let _ = crate::screenshot::capture_window(sub, &format!("{out}-sub.png"));
+                }
+                post(root, WM_CANCELMODE, 0, 0);
+                // SAFETY: stop this timer.
+                unsafe {
+                    let _ = KillTimer(None, id);
+                }
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: thread timer serviced by the menu's message loop.
+    unsafe {
+        SetTimer(None, 0, 700, Some(shoot));
+    }
+    let _ = crate::popupmenu::track(entries, POINT { x: 300, y: 200 }, palette);
+    Ok(())
 }
 
 /// `--screenshot-launcher <out.png> [--query q] [--index snapshot] [--dark]`:

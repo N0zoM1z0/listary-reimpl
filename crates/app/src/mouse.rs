@@ -4,9 +4,9 @@
 //! ```text
 //!   Search…                     → the one-line search over the window
 //!   ─────
-//!   ★ favorites, Desktop, Downloads, Documents
+//!   favorites, Desktop, Downloads, Documents, Pictures   (folders open ▸)
 //!   History ▸                   recent folders
-//!   folders open in Explorer / file apps
+//!   Open folders                folders open in Explorer / file apps
 //!   ─────
 //!   Open PowerShell here        (Explorer)
 //!   Copy folder path            (Explorer)
@@ -14,14 +14,17 @@
 //!   Options…
 //! ```
 //!
+//! Drawn by `popupmenu` (Listary style, folders expand into subfolders).
+//!
 //! A low-level mouse hook reports left-button presses on a shell item view
 //! (nothing is swallowed). Whether the first click of a pair hit empty space
 //! or an item is asked through UI Automation right away — before a
 //! double-click on a folder has navigated — so double-clicking items keeps
 //! working as always.
 
+use crate::popupmenu::{self, Entry, Picked};
 use crate::shellwin;
-use crate::util::{WStr, log, post};
+use crate::util::{log, post};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -142,84 +145,110 @@ pub fn on_hit(wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
-enum Act {
-    Search,
-    Go(String),
-    PowerShell(String),
-    CopyPath(String),
-    Options,
+/// `C:\a\b` → (`b`, `C:\a`).
+fn split(path: &str) -> (String, String) {
+    let t = path.trim_end_matches('\\');
+    match t.rsplit_once('\\') {
+        Some((parent, name)) if !name.is_empty() => (name.to_string(), if parent.ends_with(':') { format!("{parent}\\") } else { parent.to_string() }),
+        _ => (path.to_string(), String::new()),
+    }
 }
 
-fn known_folders() -> Vec<(String, String)> {
+fn folder_entry(path: &str) -> Entry {
+    let (name, parent) = split(path);
+    Entry::folder(name, path).with_hint(parent)
+}
+
+fn known_folders() -> Vec<Entry> {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
-    ["Desktop", "Downloads", "Documents"]
+    ["Desktop", "Downloads", "Documents", "Pictures"]
         .iter()
         .map(|n| (n.to_string(), format!(r"{home}\{n}")))
         .filter(|(_, p)| std::path::Path::new(p).is_dir())
+        .map(|(n, p)| Entry::folder(n, p))
         .collect()
+}
+
+/// Favorites (and the common folders) as menu entries.
+pub fn favorite_entries(shared: &crate::app::Shared) -> Vec<Entry> {
+    let mut out: Vec<Entry> = shared.settings.read().unwrap().favorites.iter().map(|f| Entry::folder(f.name.clone(), f.path.clone()).with_hint("\u{2605}")).collect();
+    out.extend(known_folders());
+    out
+}
+
+/// Recently used folders.
+pub fn history_entries(shared: &crate::app::Shared, n: usize) -> Vec<Entry> {
+    let recent: Vec<String> = shared.history.lock().unwrap().recent_folders(n).iter().map(|p| p.path.clone()).collect();
+    if recent.is_empty() {
+        return vec![Entry::disabled("No folders used yet")];
+    }
+    recent.iter().map(|p| folder_entry(p)).collect()
+}
+
+/// Folders open in Explorer and adapted file apps (except `skip`).
+pub fn open_folder_entries(skip: HWND) -> Vec<Entry> {
+    let mut seen: Vec<String> = Vec::new();
+    shellwin::open_folders()
+        .into_iter()
+        .filter(|f| f.hwnd != skip)
+        .filter(|f| {
+            let key = f.path.trim_end_matches('\\').to_lowercase();
+            !seen.contains(&key) && {
+                seen.push(key);
+                true
+            }
+        })
+        .take(12)
+        .map(|f| folder_entry(&f.path))
+        .collect()
+}
+
+const SEARCH: u32 = 1;
+const POWERSHELL: u32 = 2;
+const COPY_PATH: u32 = 3;
+const OPTIONS: u32 = 4;
+
+/// The double-click menu's entries for `target` (whose folder is `folder`).
+pub fn menu_entries(shared: &crate::app::Shared, target: HWND, folder: Option<&str>) -> Vec<Entry> {
+    let mut entries = vec![Entry::item("Search…", popupmenu::GLYPH_SEARCH, SEARCH), Entry::separator()];
+    entries.extend(favorite_entries(shared));
+    entries.push(Entry::separator());
+    entries.push(Entry::submenu("History", popupmenu::GLYPH_HISTORY, history_entries(shared, 15)));
+    let open = open_folder_entries(target);
+    if !open.is_empty() {
+        entries.push(Entry::header("Open folders"));
+        entries.extend(open);
+    }
+    entries.push(Entry::separator());
+    if folder.is_some() {
+        entries.push(Entry::item("Open PowerShell here", popupmenu::GLYPH_TERMINAL, POWERSHELL));
+        entries.push(Entry::item("Copy folder path", popupmenu::GLYPH_COPY, COPY_PATH));
+        entries.push(Entry::separator());
+    }
+    entries.push(Entry::item("Options…", popupmenu::GLYPH_SETTINGS, OPTIONS));
+    entries
 }
 
 fn show_menu(target: HWND, pt: POINT) {
     let Some(shared) = crate::app::with_app(|a| a.shared.clone()) else { return };
     let folder = shellwin::current_folder(target);
-    let mut acts: Vec<Act> = Vec::new();
+    let entries = menu_entries(&shared, target, folder.as_deref());
+    let palette = crate::app::palette_for(shared.settings.read().unwrap().appearance.theme);
+    let picked = popupmenu::track(entries, pt, palette);
     let owner = crate::app::main_window();
-    // SAFETY: menus created, tracked and destroyed here.
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let mut add = |menu: HMENU, label: &str, act: Act, enabled: bool| {
-            acts.push(act);
-            let t = WStr::new(label);
-            let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-            let _ = AppendMenuW(menu, flags, acts.len(), t.pcwstr());
-        };
-        add(menu, "Search…", Act::Search, true);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        for f in &shared.settings.read().unwrap().favorites {
-            add(menu, &format!("\u{2605}  {}", f.name), Act::Go(f.path.clone()), true);
-        }
-        for (name, path) in known_folders() {
-            add(menu, &name, Act::Go(path), true);
-        }
-        if let Ok(history) = CreatePopupMenu() {
-            let recent: Vec<String> = shared.history.lock().unwrap().recent_folders(12).iter().map(|p| p.path.clone()).collect();
-            for p in &recent {
-                add(history, p, Act::Go(p.clone()), true);
+    let here = folder.unwrap_or_default();
+    match picked {
+        Some(Picked::Id(SEARCH)) => crate::app::show_compact_over(target),
+        Some(Picked::Id(POWERSHELL)) => crate::actions::in_background(move || {
+            if let Err(e) = std::process::Command::new("powershell.exe").current_dir(&here).spawn() {
+                log(&format!("PowerShell in {here}: {e}"));
             }
-            if recent.is_empty() {
-                add(history, "(empty)", Act::Search, false);
-            }
-            let t = WStr::new("History");
-            let _ = AppendMenuW(menu, MF_POPUP, history.0 as usize, t.pcwstr());
+        }),
+        Some(Picked::Id(COPY_PATH)) => {
+            crate::actions::copy_to_clipboard(owner, &here);
         }
-        let open: Vec<shellwin::OpenFolder> = shellwin::open_folders().into_iter().filter(|f| f.hwnd != target).collect();
-        if !open.is_empty() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            for f in open.into_iter().take(10) {
-                add(menu, &f.path, Act::Go(f.path.clone()), true);
-            }
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let here = folder.clone().unwrap_or_default();
-        add(menu, "Open PowerShell here", Act::PowerShell(here.clone()), folder.is_some());
-        add(menu, "Copy folder path", Act::CopyPath(here), folder.is_some());
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(menu, "Options…", Act::Options, true);
-        crate::app::force_foreground(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, None).0;
-        let _ = DestroyMenu(menu);
-        cmd
-    };
-    let Some(act) = (cmd > 0).then(|| acts.into_iter().nth(cmd as usize - 1)).flatten() else {
-        // SAFETY: menu dismissed: back to the folder window.
-        unsafe {
-            let _ = SetForegroundWindow(target);
-        }
-        return;
-    };
-    match act {
-        Act::Search => crate::app::show_compact_over(target),
-        Act::Go(path) => {
+        Some(Picked::Id(OPTIONS)) => post(owner, WM_COMMAND, crate::tray::CMD_OPTIONS as usize, 0),
+        Some(Picked::Path(path)) => {
             // SAFETY: hand the foreground back before navigating.
             unsafe {
                 let _ = SetForegroundWindow(target);
@@ -228,14 +257,11 @@ fn show_menu(target: HWND, pt: POINT) {
                 crate::dialogbar::record(&shared, target, &path, true);
             }
         }
-        Act::PowerShell(dir) => crate::actions::in_background(move || {
-            if let Err(e) = std::process::Command::new("powershell.exe").current_dir(&dir).spawn() {
-                log(&format!("PowerShell in {dir}: {e}"));
+        _ => {
+            // SAFETY: dismissed: back to the folder window.
+            unsafe {
+                let _ = SetForegroundWindow(target);
             }
-        }),
-        Act::CopyPath(dir) => {
-            crate::actions::copy_to_clipboard(owner, &dir);
         }
-        Act::Options => post(owner, WM_COMMAND, crate::tray::CMD_OPTIONS as usize, 0),
     }
 }

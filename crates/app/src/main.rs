@@ -37,6 +37,8 @@ mod mouse;
 #[cfg(windows)]
 mod options;
 #[cfg(windows)]
+mod popupmenu;
+#[cfg(windows)]
 mod quickswitch;
 #[cfg(windows)]
 mod render;
