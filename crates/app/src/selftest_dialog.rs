@@ -264,6 +264,20 @@ pub fn run() -> bool {
                 let key = dlg.0 as isize;
                 let item = crate::uia::call(Duration::from_secs(3), move |a| crate::uia::first_item_center(a, key).and_then(|(x, y)| crate::uia::is_blank_at(a, x, y).map(|b| (x, y, b))));
                 rep.check(item.is_some_and(|(_, _, b)| !b), &format!("an item of the file list does not ({item:?})"));
+                // Details view: the strip left of a row's UIA rectangle is
+                // that row's padding (Explorer opens the item there).
+                let mut vr = windows::Win32::Foundation::RECT::default();
+                // SAFETY: plain query.
+                let _ = unsafe { GetWindowRect(view, &mut vr) };
+                let pad = crate::uia::call(Duration::from_secs(3), move |a| {
+                    let r = crate::uia::first_item_rect(a, key)?;
+                    let (x, y) = ((vr.left + r.left) / 2, (r.top + r.bottom) / 2);
+                    Some((r.left - vr.left, x, y, crate::uia::is_blank_at(a, x, y)?))
+                });
+                match pad {
+                    Some((gap, x, y, blank)) if gap >= 4 => rep.check(!blank, &format!("the left padding of a Details row does not either ({gap} px, at {x},{y})")),
+                    _ => rep.note(&format!("no left padding before the first row to test ({pad:?})")),
+                }
             }
 
 

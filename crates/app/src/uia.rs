@@ -138,25 +138,73 @@ pub fn focus(e: &IUIAutomationElement) -> bool {
 /// space rather than an item, a group title, a column header or a rename
 /// box: the element there is the list, a pane, or — when the view has not
 /// built its UI Automation tree yet — the window itself.
+///
+/// In Details view a row's UI Automation rectangle starts some way right of
+/// the view's left edge (25 px at 175 %), while Explorer counts that left
+/// padding as part of the row; there the hit is the list, but a row starts
+/// just right of the point.
 pub fn is_blank_at(a: &IUIAutomation, x: i32, y: i32) -> Option<bool> {
     // SAFETY: plain UIA queries.
     unsafe {
         let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
         let t = e.CurrentControlType().ok()?;
+        if t == UIA_ListControlTypeId && in_row_padding(a, &e, x, y) {
+            return Some(false);
+        }
         Some(t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId || t == UIA_WindowControlTypeId)
+    }
+}
+
+/// How far (in 96-dpi pixels) right of a point in Details view a row may
+/// start and the point still be its left padding.
+const ROW_PADDING: i32 = 24;
+
+/// Whether `(x, y)`, which hit the items view `list`, is the left padding
+/// of a Details-view row: the list has a column header and, at the same
+/// height a little to the right, there is an item whose rectangle starts
+/// right of the point and spans `y`.
+fn in_row_padding(a: &IUIAutomation, list: &IUIAutomationElement, x: i32, y: i32) -> bool {
+    // SAFETY: plain UIA and window queries.
+    unsafe {
+        let Ok(header) = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_HeaderControlTypeId.0)) else { return false };
+        if list.FindFirst(TreeScope_Children, &header).is_err() {
+            return false;
+        }
+        let window = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y });
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(window).max(96) as i32;
+        let reach = ROW_PADDING * dpi / 96;
+        let step = (4 * dpi / 96).max(2);
+        let mut dx = step;
+        while dx <= reach {
+            let Ok(e) = a.ElementFromPoint(windows::Win32::Foundation::POINT { x: x + dx, y }) else { return false };
+            let t = e.CurrentControlType().unwrap_or_default();
+            if t == UIA_ListItemControlTypeId {
+                let r = e.CurrentBoundingRectangle().unwrap_or_default();
+                return r.left > x && r.top <= y && y < r.bottom;
+            }
+            if t != UIA_ListControlTypeId {
+                return false; // a header, a group title, another window
+            }
+            dx += step;
+        }
+        false
+    }
+}
+
+/// Bounding rectangle of the first list item under `hwnd` (self-tests).
+pub fn first_item_rect(a: &IUIAutomation, hwnd: isize) -> Option<windows::Win32::Foundation::RECT> {
+    let root = element(a, hwnd)?;
+    // SAFETY: plain UIA queries.
+    unsafe {
+        let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
+        root.FindFirst(TreeScope_Descendants, &c).ok()?.CurrentBoundingRectangle().ok()
     }
 }
 
 /// Centre of the first list item under `hwnd` (self-tests).
 pub fn first_item_center(a: &IUIAutomation, hwnd: isize) -> Option<(i32, i32)> {
-    let root = element(a, hwnd)?;
-    // SAFETY: plain UIA queries.
-    unsafe {
-        let c = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
-        let item = root.FindFirst(TreeScope_Descendants, &c).ok()?;
-        let r = item.CurrentBoundingRectangle().ok()?;
-        Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
-    }
+    let r = first_item_rect(a, hwnd)?;
+    Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
 }
 
 /// Control type id and class name at a screen point (diagnostics).
