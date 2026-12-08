@@ -136,22 +136,63 @@ pub fn focus(e: &IUIAutomationElement) -> bool {
 
 /// Whether the point (already known to be over a shell item view) is empty
 /// space rather than an item, a group title, a column header or a rename
-/// box: the element there is the list, a pane, or — when the view has not
-/// built its UI Automation tree yet — the window itself.
+/// box. Like the reference (its in-process hook), this asks the view window
+/// itself: MSAA `accHitTest` on the window's client object, empty space
+/// being the object itself (`CHILDID_SELF`). `ElementFromPoint` is not
+/// used: it hit-tests the whole desktop and can answer with an invisible
+/// window above the view (Explorer's WinUI popup host, "主机弹出窗口"), which
+/// mouse clicks go through.
 ///
-/// In Details view a row's UI Automation rectangle starts some way right of
-/// the view's left edge (25 px at 175 %), while Explorer counts that left
-/// padding as part of the row; there the hit is the list, but a row starts
-/// just right of the point.
+/// In Details view a row starts some way right of the view's left edge
+/// (25 px at 175 %), while Explorer counts that left padding as part of the
+/// row; there the hit is the list, but a row starts just right of the point.
 pub fn is_blank_at(a: &IUIAutomation, x: i32, y: i32) -> Option<bool> {
-    // SAFETY: plain UIA queries.
+    // SAFETY: plain query.
+    let view = unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y }) };
+    let acc = accessible(view)?;
+    match hit(&acc, x, y)? {
+        Hit::Item(_) => Some(false),
+        Hit::Empty => Some(!in_row_padding(a, view, &acc, x, y)),
+    }
+}
+
+enum Hit {
+    Empty,
+    /// An item (or a part of one), with its screen rectangle when known.
+    Item(Option<windows::Win32::Foundation::RECT>),
+}
+
+/// The MSAA client object of a window.
+fn accessible(hwnd: HWND) -> Option<IAccessible> {
+    let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: plain MSAA query; on success `p` holds an owned IAccessible.
     unsafe {
-        let e = a.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }).ok()?;
-        let t = e.CurrentControlType().ok()?;
-        if t == UIA_ListControlTypeId && in_row_padding(a, &e, x, y) {
-            return Some(false);
+        AccessibleObjectFromWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut p).ok()?;
+        (!p.is_null()).then(|| IAccessible::from_raw(p))
+    }
+}
+
+fn hit(acc: &IAccessible, x: i32, y: i32) -> Option<Hit> {
+    use windows::Win32::System::Variant::{VT_DISPATCH, VT_I4};
+    // SAFETY: plain MSAA calls; the VARIANT's fields are read by its type.
+    unsafe {
+        let v = acc.accHitTest(x, y).ok()?;
+        let raw = v.as_raw();
+        let vt = raw.Anonymous.Anonymous.vt;
+        let location = |obj: &IAccessible, child: &VARIANT| {
+            let (mut l, mut t, mut w, mut h) = (0, 0, 0, 0);
+            obj.accLocation(&mut l, &mut t, &mut w, &mut h, child).ok().map(|_| windows::Win32::Foundation::RECT { left: l, top: t, right: l + w, bottom: t + h })
+        };
+        if vt == VT_I4.0 {
+            let id = raw.Anonymous.Anonymous.Anonymous.lVal;
+            return Some(if id == 0 { Hit::Empty } else { Hit::Item(location(acc, &VARIANT::from(id))) });
         }
-        Some(t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId || t == UIA_WindowControlTypeId)
+        if vt == VT_DISPATCH.0 {
+            let p = raw.Anonymous.Anonymous.Anonymous.pdispVal;
+            let obj = windows::Win32::System::Com::IDispatch::from_raw_borrowed(&p).and_then(|d| d.cast::<IAccessible>().ok());
+            return Some(Hit::Item(obj.and_then(|o| location(&o, &VARIANT::from(0i32)))));
+        }
+        None // nothing there (VT_EMPTY: outside the window)
     }
 }
 
@@ -159,33 +200,28 @@ pub fn is_blank_at(a: &IUIAutomation, x: i32, y: i32) -> Option<bool> {
 /// start and the point still be its left padding.
 const ROW_PADDING: i32 = 24;
 
-/// Whether `(x, y)`, which hit the items view `list`, is the left padding
-/// of a Details-view row: the list has a column header and, at the same
-/// height a little to the right, there is an item whose rectangle starts
-/// right of the point and spans `y`.
-fn in_row_padding(a: &IUIAutomation, list: &IUIAutomationElement, x: i32, y: i32) -> bool {
+/// Whether `(x, y)`, empty space of the item view `view`, is the left
+/// padding of a Details-view row: the view has a column header and, at the
+/// same height a little to the right, there is an item whose rectangle
+/// starts right of the point and spans `y`.
+fn in_row_padding(a: &IUIAutomation, view: HWND, acc: &IAccessible, x: i32, y: i32) -> bool {
     // SAFETY: plain UIA and window queries.
     unsafe {
+        let Some(list) = element(a, view.0 as isize) else { return false };
         let Ok(header) = a.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_HeaderControlTypeId.0)) else { return false };
         if list.FindFirst(TreeScope_Children, &header).is_err() {
             return false;
         }
-        let window = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT { x, y });
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(window).max(96) as i32;
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(view).max(96) as i32;
         let reach = ROW_PADDING * dpi / 96;
         let step = (4 * dpi / 96).max(2);
         let mut dx = step;
         while dx <= reach {
-            let Ok(e) = a.ElementFromPoint(windows::Win32::Foundation::POINT { x: x + dx, y }) else { return false };
-            let t = e.CurrentControlType().unwrap_or_default();
-            if t == UIA_ListItemControlTypeId {
-                let r = e.CurrentBoundingRectangle().unwrap_or_default();
-                return r.left > x && r.top <= y && y < r.bottom;
+            match hit(acc, x + dx, y) {
+                Some(Hit::Empty) => dx += step,
+                Some(Hit::Item(Some(r))) => return r.left > x && r.top <= y && y < r.bottom,
+                _ => return false,
             }
-            if t != UIA_ListControlTypeId {
-                return false; // a header, a group title, another window
-            }
-            dx += step;
         }
         false
     }

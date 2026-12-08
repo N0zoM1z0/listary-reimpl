@@ -131,12 +131,16 @@ project.
   - Probe such behaviour with side-effect-free APIs (`SHParseDisplayName`,
     PowerShell `Shell.Application.NameSpace(...)`), never by driving real
     dialogs on the user's desktop.
-- **Empty space vs an item in Explorer's view**: UI Automation
-  `ElementFromPoint`. List or Pane means empty space; Window means the view
-  has not built its tree yet. Ask *at the first click*, before a
-  double-click on a folder has navigated away. The first UIA query into a
-  process is the slow one, so pre-connect when an Explorer window comes to
-  the front.
+- **Empty space vs an item in Explorer's view**: hit-test the view window
+  itself, MSAA `accHitTest` on `AccessibleObjectFromWindow(view,
+  OBJID_CLIENT)`: `CHILDID_SELF` means empty space (what the reference's
+  hook does). Not UIA `ElementFromPoint`: it hit-tests the whole desktop
+  and on Windows 11 can answer with an invisible WinUI popup host above
+  the view ("主机弹出窗口", a Pane) that clicks go through, so a
+  double-click on a folder looked like one on empty space. Ask *at the
+  first click*, before a double-click on a folder has navigated away. The
+  first query into a process is the slow one, so pre-connect when an
+  Explorer window comes to the front.
 - **Popup menus from a background process**:
   - Taking the foreground costs ~200 ms and can fail. Show the menu without
     activating it, read keys from the low-level keyboard hook, and close it

@@ -93,15 +93,28 @@ default on) — and a middle click (`EnableMouseMiddleClick`) — open the
 currently opened folders, Open PowerShell, Commands ▸, Options. It is a
 menu, not a search box.
 
+How the reference tells empty space from an item (`ListaryHook64`, injected
+into Explorer): a `WH_GETMESSAGE` hook sees `WM_LBUTTONDOWN` /
+`WM_LBUTTONDBLCLK` before Explorer handles them. A double-click is a real
+`WM_LBUTTONDBLCLK`, or two presses within `GetDoubleClickTime()` (and at
+least 2 ms apart) less than 10 px apart (|dx| + |dy|). The window must
+have a `SHELLDLL_DefView` ancestor. At that second press it asks
+`AccessibleObjectFromWindow(view, OBJID_CLIENT)` →
+`IAccessible::accHitTest(screen point)`; only `VT_I4 CHILDID_SELF` (the
+view itself) is empty space, and then it posts `0x80CD` to Listary, which
+raises the list's double-click event → `ShowMenu(MenuType.Popup)`.
+
 listary-reimpl: the same corner placement for the one-line bar
 (`Layout::compact`, query line at the bottom, results above, no footer;
 also used over the dialog bar's search field), and the double-click menu
 with "Search…" added at its top. The double-click is seen by a low-level
 mouse hook that only reports presses on a shell item view; whether the
-first click hit empty space is asked through UI Automation at once
-(`ElementFromPoint` → the list itself, `UIItemsView`, rather than an item)
-so a double-click on a folder, which navigates, is never mistaken for one
-on empty space. Middle clicks are left to Explorer (new tab).
+first click hit empty space is asked of the view window at once (MSAA
+`accHitTest` → `CHILDID_SELF`, as the reference) so a double-click on a
+folder, which navigates, is never mistaken for one on empty space. One
+difference: in Details view the left padding of a row (left of its
+accessible rectangle, 25 px at 175 %) counts as the row, not as empty
+space. Middle clicks are left to Explorer (new tab).
 
 ## Favorites
 

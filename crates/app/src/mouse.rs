@@ -21,9 +21,9 @@
 //!
 //! A low-level mouse hook reports left-button presses on a shell item view
 //! (nothing is swallowed). Whether the first click of a pair hit empty space
-//! or an item is asked through UI Automation right away — before a
-//! double-click on a folder has navigated — so double-clicking items keeps
-//! working as always.
+//! or an item is asked right away — before a double-click on a folder has
+//! navigated — of the view window itself (MSAA `accHitTest`, see
+//! `uia::is_blank_at`), so double-clicking items keeps working as always.
 
 use crate::popupmenu::{self, Entry, Picked};
 use crate::shellwin;
